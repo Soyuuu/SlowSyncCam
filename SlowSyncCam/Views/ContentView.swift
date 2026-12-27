@@ -1,0 +1,442 @@
+import SwiftUI
+
+struct ContentView: View {
+    @StateObject private var camera = CameraManager()
+    @State private var selectedTab: ControlTab? = .flash
+    @State private var showPresetsSheet = false
+    @State private var showPhotoPreview = false
+    @State private var focusIndicatorPoint: CGPoint?
+    @State private var baseZoomFactor: CGFloat = 1.0
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if camera.isAuthorized {
+                mainCameraLayout
+            } else {
+                permissionView
+            }
+        }
+        .onAppear {
+            camera.checkPermissionsAndStart()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active && camera.isAuthorized {
+                camera.startSession()
+            } else if newPhase == .background {
+                camera.stopSession()
+            }
+        }
+        .sheet(isPresented: $showPresetsSheet) {
+            PresetsSheetView(camera: camera)
+        }
+        .sheet(isPresented: $showPhotoPreview) {
+            if let shot = camera.lastShot {
+                PhotoPreviewSheet(shot: shot)
+            }
+        }
+    }
+
+    // MARK: - Main Camera Layout
+    private var mainCameraLayout: some View {
+        VStack(spacing: 8) {
+            topHUD
+
+            // 4:3 Native Photo Viewfinder
+            ZStack {
+                CameraPreviewView(
+                    session: camera.session,
+                    onTapToFocus: { devicePoint, viewPoint in
+                        camera.focusAt(devicePoint: devicePoint)
+                        showFocusReticle(at: viewPoint)
+                    },
+                    onPinchZoom: { scale in
+                        camera.setZoom(factor: baseZoomFactor * scale)
+                    },
+                    onPinchEnded: {
+                        baseZoomFactor = camera.currentZoomFactor
+                    }
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if camera.showGrid {
+                    RuleOfThirdsGrid()
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                if let point = focusIndicatorPoint {
+                    FocusReticleView(point: point)
+                }
+
+                // Top Status / Exposing Banner inside Viewfinder
+                VStack {
+                    if camera.isCapturing {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                            Text("EXPOSING · \(camera.torchSyncMode.rawValue.uppercased())")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.75))
+                        .clipShape(Capsule())
+                        .padding(.top, 10)
+                    } else if let msg = camera.statusMessage {
+                        Text(msg)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.72))
+                            .clipShape(Capsule())
+                            .padding(.top, 10)
+                            .transition(.opacity)
+                    }
+
+                    Spacer()
+
+                    // Expandable Control Drawer Overlaid Cleanly on Bottom of Viewfinder
+                    if let tab = selectedTab {
+                        ControlPanelView(camera: camera, activeTab: tab) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                selectedTab = nil
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    // Lens Switcher Pills
+                    lensSwitcherBar
+                        .padding(.bottom, 10)
+                }
+
+                // Self-Timer Countdown Overlay
+                if camera.countdownRemaining > 0 {
+                    Text("\(camera.countdownRemaining)")
+                        .font(.system(size: 96, weight: .bold, design: .rounded))
+                        .foregroundColor(.yellow)
+                        .shadow(color: .black.opacity(0.75), radius: 10)
+                }
+            }
+            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .layoutPriority(1)
+
+            // Parameter Tabs
+            parameterTabBar
+
+            // Bottom Shutter Deck
+            shutterDeck
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Top HUD
+    private var topHUD: some View {
+        HStack(spacing: 8) {
+            // Live Exposure Readout Pill
+            HStack(spacing: 6) {
+                Text(camera.isManualExposure ? "M" : "A")
+                    .font(.caption2.weight(.black))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(camera.isManualExposure ? Color.yellow : Color.white.opacity(0.2))
+                    .foregroundColor(camera.isManualExposure ? .black : .white)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                Text(ShutterFormatter.format(camera.isManualExposure ? camera.shutterSeconds : camera.liveShutterSeconds))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundColor(.white)
+
+                Text("ISO \(Int((camera.isManualExposure ? camera.iso : camera.liveISO).rounded()))")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundColor(.white.opacity(0.8))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.1))
+            .clipShape(Capsule())
+
+            Spacer()
+
+            // Format Toggle
+            Button {
+                camera.photoFormat = camera.photoFormat == .heif ? .jpeg : .heif
+                camera.showStatus("Format: \(camera.photoFormat.rawValue)")
+            } label: {
+                Text(camera.photoFormat.rawValue)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Self-Timer Cycle
+            Button {
+                let all = SelfTimerOption.allCases
+                if let idx = all.firstIndex(of: camera.selfTimer) {
+                    camera.selfTimer = all[(idx + 1) % all.count]
+                    camera.showStatus("Timer: \(camera.selfTimer.label)")
+                }
+            } label: {
+                HStack(spacing: 2) {
+                    Image(systemName: "timer")
+                        .font(.caption)
+                    if camera.selfTimer != .off {
+                        Text(camera.selfTimer.label)
+                            .font(.caption2.weight(.bold))
+                    }
+                }
+                .foregroundColor(camera.selfTimer == .off ? .white.opacity(0.8) : .yellow)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Grid Toggle
+            Button {
+                camera.showGrid.toggle()
+            } label: {
+                Image(systemName: "grid")
+                    .font(.caption)
+                    .foregroundColor(camera.showGrid ? .yellow : .white.opacity(0.75))
+                    .padding(6)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Presets Button
+            Button {
+                showPresetsSheet = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.yellow)
+                    .padding(6)
+                    .background(Color.yellow.opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    // MARK: - Lens Switcher
+    private var lensSwitcherBar: some View {
+        HStack(spacing: 6) {
+            ForEach(camera.availableLenses) { lens in
+                let isSelected = camera.activeLens == lens
+                Button {
+                    baseZoomFactor = 1.0
+                    camera.switchLens(to: lens)
+                } label: {
+                    Text(isSelected && camera.currentZoomFactor > 1.05
+                         ? String(format: "%.1f×", camera.currentZoomFactor)
+                         : lens.rawValue)
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .frame(minWidth: 34, minHeight: 28)
+                        .padding(.horizontal, 4)
+                        .background(isSelected ? Color.yellow : Color.black.opacity(0.55))
+                        .foregroundColor(isSelected ? .black : .white)
+                        .clipShape(Capsule())
+                }
+                .disabled(camera.isCapturing)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.45))
+        .clipShape(Capsule())
+    }
+
+    // MARK: - Parameter Tab Strip
+    private var parameterTabBar: some View {
+        HStack(spacing: 6) {
+            ForEach(ControlTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        selectedTab = isSelected ? nil : tab
+                    }
+                } label: {
+                    VStack(spacing: 2) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(isSelected ? .black : .yellow)
+                        Text(valueSummary(for: tab))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(isSelected ? .black : .white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(isSelected ? Color.yellow : Color.white.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func valueSummary(for tab: ControlTab) -> String {
+        switch tab {
+        case .shutter:
+            return camera.isManualExposure ? ShutterFormatter.format(camera.shutterSeconds) : "Auto"
+        case .iso:
+            return camera.isManualExposure ? "\(Int(camera.iso.rounded()))" : "Auto"
+        case .flash:
+            switch camera.torchSyncMode {
+            case .off: return "Off"
+            case .continuous: return "Hold"
+            case .frontCurtain: return "F·\(Int(camera.torchPulseMs))"
+            case .rearCurtain: return "R·\(Int(camera.torchPulseMs))"
+            }
+        case .focus:
+            if !camera.supportsManualFocus { return "Fix" }
+            return camera.isManualFocus ? String(format: "%.2f", camera.focusLensPosition) : "AF"
+        case .wb:
+            return camera.isManualWB ? "\(Int(camera.wbTemperature / 100))00K" : "AWB"
+        }
+    }
+
+    // MARK: - Shutter Deck
+    private var shutterDeck: some View {
+        HStack {
+            // Thumbnail of Last Captured Photo
+            Button {
+                if camera.lastShot != nil {
+                    showPhotoPreview = true
+                }
+            } label: {
+                Group {
+                    if let shot = camera.lastShot {
+                        Image(uiImage: shot.image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            Color.white.opacity(0.1)
+                            Image(systemName: "photo")
+                                .foregroundColor(.white.opacity(0.45))
+                        }
+                    }
+                }
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.white.opacity(0.25), lineWidth: 1)
+                )
+            }
+
+            Spacer()
+
+            // Main Shutter Button with Live Slow-Shutter Progress Ring
+            Button {
+                camera.triggerCapture()
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(Color.white.opacity(0.35), lineWidth: 4)
+                        .frame(width: 76, height: 76)
+
+                    if camera.isCapturing {
+                        Circle()
+                            .trim(from: 0, to: max(0.05, camera.captureProgress))
+                            .stroke(Color.yellow, style: StrokeStyle(lineWidth: 4.5, lineCap: .round))
+                            .frame(width: 76, height: 76)
+                            .rotationEffect(.degrees(-90))
+                    }
+
+                    if camera.countdownRemaining > 0 {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.red)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Circle()
+                            .fill(camera.isCapturing ? Color.red : Color.white)
+                            .frame(width: camera.isCapturing ? 54 : 62, height: camera.isCapturing ? 54 : 62)
+                            .animation(.easeInOut(duration: 0.15), value: camera.isCapturing)
+                    }
+                }
+            }
+            .disabled(camera.isCapturing)
+
+            Spacer()
+
+            // Quick Torch Mode Cycle Shortcut
+            Button {
+                let all = TorchSyncMode.allCases
+                if let idx = all.firstIndex(of: camera.torchSyncMode) {
+                    camera.torchSyncMode = all[(idx + 1) % all.count]
+                    camera.showStatus("Torch Sync: \(camera.torchSyncMode.rawValue)")
+                }
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: camera.torchSyncMode.iconName)
+                        .font(.system(size: 18, weight: .semibold))
+                    Text(camera.torchSyncMode.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundColor(camera.torchSyncMode == .off ? .white.opacity(0.65) : .yellow)
+                .frame(width: 52, height: 52)
+                .background(camera.torchSyncMode == .off ? Color.white.opacity(0.1) : Color.yellow.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 2)
+    }
+
+    // MARK: - Permission View
+    private var permissionView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "camera.aperture")
+                .font(.system(size: 56))
+                .foregroundColor(.yellow)
+
+            Text("SlowSync Cam")
+                .font(.title2.weight(.bold))
+                .foregroundColor(.white)
+
+            Text(camera.permissionError ?? "Membutuhkan izin akses kamera untuk memotret slow shutter dengan torch pulse.")
+                .font(.subheadline)
+                .foregroundColor(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+
+            Button("Buka Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.yellow)
+            .foregroundColor(.black)
+        }
+    }
+
+    private func showFocusReticle(at point: CGPoint) {
+        withAnimation(.easeOut(duration: 0.12)) {
+            focusIndicatorPoint = point
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            withAnimation(.easeOut(duration: 0.25)) {
+                if focusIndicatorPoint == point {
+                    focusIndicatorPoint = nil
+                }
+            }
+        }
+    }
+}

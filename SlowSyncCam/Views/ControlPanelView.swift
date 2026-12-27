@@ -1,0 +1,469 @@
+import SwiftUI
+
+struct ControlPanelView: View {
+    @ObservedObject var camera: CameraManager
+    let activeTab: ControlTab
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            // Header row
+            HStack {
+                Text(tabTitle)
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.yellow)
+                    .tracking(0.8)
+
+                Spacer()
+
+                Button(action: onClose) {
+                    Image(systemName: "chevron.down.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+            }
+
+            switch activeTab {
+            case .shutter:
+                shutterControls
+            case .iso:
+                isoControls
+            case .flash:
+                flashControls
+            case .focus:
+                focusControls
+            case .wb:
+                whiteBalanceControls
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.black.opacity(0.82))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                )
+        )
+    }
+
+    private var tabTitle: String {
+        switch activeTab {
+        case .shutter: return "SHUTTER SPEED"
+        case .iso: return "ISO SENSITIVITY"
+        case .flash: return "TORCH PULSE SYNC"
+        case .focus: return "MANUAL FOCUS"
+        case .wb: return "WHITE BALANCE"
+        }
+    }
+
+    // MARK: - Shutter Controls
+    private var shutterControls: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                modeTogglePill(title: "AUTO", isActive: !camera.isManualExposure) {
+                    camera.isManualExposure = false
+                }
+                modeTogglePill(title: "MANUAL", isActive: camera.isManualExposure) {
+                    camera.isManualExposure = true
+                }
+
+                Spacer()
+
+                Button {
+                    camera.brightViewfinder.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: camera.brightViewfinder ? "eye.fill" : "eye.slash")
+                            .font(.caption2)
+                        Text(camera.brightViewfinder ? "Bright VF" : "WYSIWYG")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(camera.brightViewfinder ? Color.yellow.opacity(0.22) : Color.white.opacity(0.12))
+                    .foregroundColor(camera.brightViewfinder ? .yellow : .white.opacity(0.85))
+                    .clipShape(Capsule())
+                }
+                .disabled(!camera.isManualExposure)
+                .opacity(camera.isManualExposure ? 1 : 0.45)
+            }
+
+            if camera.isManualExposure {
+                VStack(spacing: 6) {
+                    HStack {
+                        Text(ShutterFormatter.format(camera.shutterSeconds))
+                            .font(.system(.title3, design: .monospaced).weight(.bold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Text("Range: \(ShutterFormatter.format(camera.minShutterSeconds)) – \(ShutterFormatter.format(camera.maxShutterSeconds))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+
+                    Slider(value: shutterLogBinding, in: 0...1)
+                        .tint(.yellow)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(validShutterPresets, id: \.self) { sec in
+                                let isSelected = abs(camera.shutterSeconds - sec) / max(sec, 0.001) < 0.08
+                                Button {
+                                    camera.shutterSeconds = sec
+                                } label: {
+                                    Text(ShutterFormatter.format(sec))
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                                        .foregroundColor(isSelected ? .black : .white)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("Mode Auto aktif — kamera otomatis mengatur Shutter & ISO. Pindah ke MANUAL untuk slow shutter.")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.65))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var validShutterPresets: [Double] {
+        var list = ShutterFormatter.quickPresets.filter {
+            $0 >= camera.minShutterSeconds * 0.95 && $0 <= camera.maxShutterSeconds * 1.05
+        }.map { min(max($0, camera.minShutterSeconds), camera.maxShutterSeconds) }
+
+        if let last = list.last, abs(last - camera.maxShutterSeconds) > 0.05 {
+            list.append(camera.maxShutterSeconds)
+        }
+        return list
+    }
+
+    private var shutterLogBinding: Binding<Double> {
+        Binding<Double>(
+            get: {
+                let minLog = log10(max(camera.minShutterSeconds, 0.0001))
+                let maxLog = log10(max(camera.maxShutterSeconds, camera.minShutterSeconds + 0.0001))
+                let currentLog = log10(max(camera.shutterSeconds, 0.0001))
+                guard maxLog > minLog else { return 0.5 }
+                return min(1, max(0, (currentLog - minLog) / (maxLog - minLog)))
+            },
+            set: { normalized in
+                let minLog = log10(max(camera.minShutterSeconds, 0.0001))
+                let maxLog = log10(max(camera.maxShutterSeconds, camera.minShutterSeconds + 0.0001))
+                let sec = pow(10.0, minLog + normalized * (maxLog - minLog))
+                camera.shutterSeconds = min(max(sec, camera.minShutterSeconds), camera.maxShutterSeconds)
+            }
+        )
+    }
+
+    // MARK: - ISO Controls
+    private var isoControls: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                modeTogglePill(title: "AUTO", isActive: !camera.isManualExposure) {
+                    camera.isManualExposure = false
+                }
+                modeTogglePill(title: "MANUAL", isActive: camera.isManualExposure) {
+                    camera.isManualExposure = true
+                }
+                Spacer()
+                Text("ISO \(Int(camera.iso.rounded()))")
+                    .font(.system(.headline, design: .monospaced).weight(.bold))
+                    .foregroundColor(.white)
+            }
+
+            if camera.isManualExposure {
+                Slider(value: isoLogBinding, in: 0...1)
+                    .tint(.yellow)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(validISOPresets, id: \.self) { value in
+                            let isSelected = abs(camera.iso - value) < max(5, value * 0.08)
+                            Button {
+                                camera.iso = value
+                            } label: {
+                                Text("\(Int(value))")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                                    .foregroundColor(isSelected ? .black : .white)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("ISO dikontrol otomatis (live: ISO \(Int(camera.liveISO.rounded()))). Pilih MANUAL untuk mengunci ISO rendah saat slow-sync flash.")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.65))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var validISOPresets: [Float] {
+        let base: [Float] = [32, 50, 64, 100, 200, 400, 800, 1600]
+        var result: [Float] = [camera.minISO.rounded()]
+        for v in base where v > camera.minISO + 4 && v <= camera.maxISO {
+            result.append(v)
+        }
+        return result
+    }
+
+    private var isoLogBinding: Binding<Double> {
+        Binding<Double>(
+            get: {
+                let minLog = log10(Double(max(camera.minISO, 1)))
+                let maxLog = log10(Double(max(camera.maxISO, camera.minISO + 1)))
+                let curLog = log10(Double(max(camera.iso, 1)))
+                guard maxLog > minLog else { return 0 }
+                return min(1, max(0, (curLog - minLog) / (maxLog - minLog)))
+            },
+            set: { norm in
+                let minLog = log10(Double(max(camera.minISO, 1)))
+                let maxLog = log10(Double(max(camera.maxISO, camera.minISO + 1)))
+                let val = Float(pow(10.0, minLog + norm * (maxLog - minLog)))
+                camera.iso = min(max(val, camera.minISO), camera.maxISO)
+            }
+        )
+    }
+
+    // MARK: - Flash / Torch Pulse Controls
+    private var flashControls: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 6) {
+                ForEach(TorchSyncMode.allCases) { mode in
+                    let isSelected = camera.torchSyncMode == mode
+                    Button {
+                        camera.torchSyncMode = mode
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: mode.iconName)
+                                .font(.caption2)
+                            Text(mode.rawValue)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                        .foregroundColor(isSelected ? .black : .white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            Text(camera.torchSyncMode.subtitle)
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.7))
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if camera.torchSyncMode != .off {
+                if camera.torchSyncMode == .frontCurtain || camera.torchSyncMode == .rearCurtain {
+                    VStack(spacing: 2) {
+                        HStack {
+                            Text("Pulse Duration")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.75))
+                            Spacer()
+                            Text("\(Int(camera.torchPulseMs)) ms")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundColor(.yellow)
+                        }
+                        Slider(value: $camera.torchPulseMs, in: 20...300, step: 5)
+                            .tint(.yellow)
+                    }
+
+                    VStack(spacing: 2) {
+                        HStack {
+                            Text("Sync Fine-Tune")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.75))
+                            Spacer()
+                            Button {
+                                camera.syncOffsetMs = 0
+                            } label: {
+                                Text("\(camera.syncOffsetMs >= 0 ? "+" : "")\(Int(camera.syncOffsetMs)) ms")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundColor(camera.syncOffsetMs == 0 ? .white.opacity(0.8) : .orange)
+                            }
+                        }
+                        Slider(value: $camera.syncOffsetMs, in: -80...150, step: 5)
+                            .tint(.orange)
+                    }
+                }
+
+                VStack(spacing: 2) {
+                    HStack {
+                        Text("LED Power")
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.75))
+                        Spacer()
+                        Text("\(Int((camera.torchLevel * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundColor(.white)
+                    }
+                    Slider(value: $camera.torchLevel, in: 0.1...1.0, step: 0.05)
+                        .tint(.yellow)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        camera.testTorchPulse()
+                    } label: {
+                        Label("Test Kedip", systemImage: "bolt.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.15))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                    }
+
+                    Button {
+                        camera.modelingLightOn.toggle()
+                    } label: {
+                        Label(camera.modelingLightOn ? "Senter Preview: ON" : "Senter Preview", systemImage: "flashlight.on.fill")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(camera.modelingLightOn ? Color.yellow : Color.white.opacity(0.15))
+                            .foregroundColor(camera.modelingLightOn ? .black : .white)
+                            .clipShape(Capsule())
+                    }
+
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    // MARK: - Focus Controls
+    private var focusControls: some View {
+        VStack(spacing: 10) {
+            if camera.supportsManualFocus {
+                HStack(spacing: 8) {
+                    modeTogglePill(title: "AUTO AF", isActive: !camera.isManualFocus) {
+                        camera.isManualFocus = false
+                    }
+                    modeTogglePill(title: "MANUAL MF", isActive: camera.isManualFocus) {
+                        camera.isManualFocus = true
+                    }
+                    Spacer()
+                    Text(camera.isManualFocus ? String(format: "%.2f", camera.focusLensPosition) : "Tap layar")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundColor(.white.opacity(0.8))
+                }
+
+                if camera.isManualFocus {
+                    HStack(spacing: 8) {
+                        Image(systemName: "camera.macro")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.7))
+                        Slider(value: $camera.focusLensPosition, in: 0.0...1.0)
+                            .tint(.yellow)
+                        Image(systemName: "mountain.2.fill")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.7))
+                    }
+                }
+            } else {
+                Text("Lensa \(camera.activeLens.rawValue) (\(camera.activeLens.focalLabel)) menggunakan Fixed Focus hardware sehingga fokus manual tidak tersedia.")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - White Balance Controls
+    private var whiteBalanceControls: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 8) {
+                modeTogglePill(title: "AWB", isActive: !camera.isManualWB) {
+                    camera.isManualWB = false
+                }
+                modeTogglePill(title: "MANUAL", isActive: camera.isManualWB) {
+                    camera.isManualWB = true
+                }
+                Spacer()
+                if camera.isManualWB {
+                    Text("\(Int(camera.wbTemperature))K · Tint \(Int(camera.wbTint))")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundColor(.white)
+                }
+            }
+
+            if camera.isManualWB {
+                VStack(spacing: 2) {
+                    HStack {
+                        Text("Temp (Kelvin)")
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.7))
+                        Spacer()
+                        Text("\(Int(camera.wbTemperature))K")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.yellow)
+                    }
+                    Slider(value: $camera.wbTemperature, in: 2500...8000, step: 100)
+                        .tint(.yellow)
+                }
+
+                VStack(spacing: 2) {
+                    HStack {
+                        Text("Tint (Green ↔ Magenta)")
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.7))
+                        Spacer()
+                        Text("\(Int(camera.wbTint))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.white)
+                    }
+                    Slider(value: $camera.wbTint, in: -50...50, step: 2)
+                        .tint(.pink)
+                }
+
+                HStack(spacing: 6) {
+                    wbQuickButton("3200K", temp: 3200)
+                    wbQuickButton("4500K", temp: 4500)
+                    wbQuickButton("5500K", temp: 5500)
+                    wbQuickButton("6800K", temp: 6800)
+                }
+            }
+        }
+    }
+
+    private func wbQuickButton(_ label: String, temp: Float) -> some View {
+        Button {
+            camera.wbTemperature = temp
+            camera.wbTint = 0
+        } label: {
+            Text(label)
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(abs(camera.wbTemperature - temp) < 150 ? Color.yellow : Color.white.opacity(0.12))
+                .foregroundColor(abs(camera.wbTemperature - temp) < 150 ? .black : .white)
+                .clipShape(Capsule())
+        }
+    }
+
+    private func modeTogglePill(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(isActive ? Color.yellow : Color.white.opacity(0.12))
+                .foregroundColor(isActive ? .black : .white)
+                .clipShape(Capsule())
+        }
+    }
+}

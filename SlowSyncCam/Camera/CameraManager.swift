@@ -1,0 +1,916 @@
+import AVFoundation
+import Photos
+import SwiftUI
+import UIKit
+
+final class CameraManager: NSObject, ObservableObject {
+    let session = AVCaptureSession()
+
+    // MARK: - Published State (UI)
+    @Published var isAuthorized = false
+    @Published var permissionError: String?
+    @Published var isSessionRunning = false
+    @Published var isCapturing = false
+    @Published var captureProgress: Double = 0.0
+    @Published var countdownRemaining: Int = 0
+    @Published var statusMessage: String?
+
+    // Lens & Hardware Ranges
+    @Published var availableLenses: [CameraLens] = [.wide]
+    @Published var activeLens: CameraLens = .wide
+    @Published var minShutterSeconds: Double = 1.0 / 4000.0
+    @Published var maxShutterSeconds: Double = 1.0
+    @Published var minISO: Float = 32
+    @Published var maxISO: Float = 2000
+    @Published var supportsManualFocus = true
+    @Published var supportsTorch = true
+    @Published var currentZoomFactor: CGFloat = 1.0
+    @Published var maxZoomFactor: CGFloat = 6.0
+
+    // Live Telemetry
+    @Published var liveShutterSeconds: Double = 1.0 / 60.0
+    @Published var liveISO: Float = 100
+
+    // Manual Exposure Controls
+    @Published var isManualExposure = true {
+        didSet { applyLiveCameraSettings() }
+    }
+    @Published var shutterSeconds: Double = 0.25 {
+        didSet {
+            if isManualExposure && !brightViewfinder {
+                applyLiveCameraSettings()
+            }
+        }
+    }
+    @Published var iso: Float = 64 {
+        didSet {
+            if isManualExposure && !brightViewfinder {
+                applyLiveCameraSettings()
+            }
+        }
+    }
+    /// When enabled, viewfinder stays auto-exposed so you can frame in dark rooms,
+    /// and switches to exact manual shutter/ISO right before capture.
+    @Published var brightViewfinder = true {
+        didSet { applyLiveCameraSettings() }
+    }
+
+    // Torch Pulse Controls
+    @Published var torchSyncMode: TorchSyncMode = .rearCurtain
+    @Published var torchPulseMs: Double = 75
+    @Published var torchLevel: Float = 1.0
+    @Published var syncOffsetMs: Double = 0
+    @Published var modelingLightOn = false {
+        didSet { setModelingLight(modelingLightOn) }
+    }
+
+    // Focus Controls
+    private var suppressFocusApply = false
+    @Published var isManualFocus = false {
+        didSet {
+            if !suppressFocusApply { applyFocusSettings() }
+        }
+    }
+    @Published var focusLensPosition: Float = 0.5 {
+        didSet {
+            if isManualFocus { applyFocusSettings() }
+        }
+    }
+
+    // White Balance Controls
+    @Published var isManualWB = false {
+        didSet { applyWhiteBalanceSettings() }
+    }
+    @Published var wbTemperature: Float = 5200 {
+        didSet {
+            if isManualWB { applyWhiteBalanceSettings() }
+        }
+    }
+    @Published var wbTint: Float = 0 {
+        didSet {
+            if isManualWB { applyWhiteBalanceSettings() }
+        }
+    }
+
+    // Utility Controls
+    @Published var selfTimer: SelfTimerOption = .off
+    @Published var photoFormat: PhotoFormatOption = .heif
+    @Published var showGrid = true
+
+    // Last Capture
+    @Published var lastShot: CapturedShotInfo?
+
+    // MARK: - Private Properties
+    private let sessionQueue = DispatchQueue(label: "com.slowsynccam.session", qos: .userInitiated)
+    private let torchQueue = DispatchQueue(label: "com.slowsynccam.torch", qos: .userInteractive)
+    private let photoOutput = AVCapturePhotoOutput()
+    private var videoInput: AVCaptureDeviceInput?
+    private var videoDevice: AVCaptureDevice?
+    private var telemetryTimer: Timer?
+    private var countdownWorkItem: DispatchWorkItem?
+    private var progressTimer: Timer?
+    private var torchSafetyWorkItem: DispatchWorkItem?
+    private var activeCaptureContext: CaptureContext?
+    private var statusClearWorkItem: DispatchWorkItem?
+
+    private struct CaptureContext {
+        let manualExposure: Bool
+        let effectiveShutterSeconds: Double
+        let effectiveISO: Float
+        let lens: CameraLens
+        let syncMode: TorchSyncMode
+        let pulseMs: Double
+        let torchLevel: Float
+        let offsetMs: Double
+        let restoreAutoAfterCapture: Bool
+        let restoreModelingLight: Bool
+    }
+
+    override init() {
+        super.init()
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        discoverLenses()
+    }
+
+    deinit {
+        telemetryTimer?.invalidate()
+        progressTimer?.invalidate()
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
+
+    // MARK: - Setup & Permissions
+    func checkPermissionsAndStart() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            DispatchQueue.main.async { self.isAuthorized = true }
+            startSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    self?.isAuthorized = granted
+                    if !granted {
+                        self?.permissionError = "Izin kamera ditolak. Aktifkan di Settings > Privacy > Camera."
+                    }
+                }
+                if granted {
+                    self?.startSession()
+                }
+            }
+        default:
+            DispatchQueue.main.async {
+                self.isAuthorized = false
+                self.permissionError = "Akses kamera belum diizinkan. Buka Settings > Privacy > Camera untuk mengaktifkan."
+            }
+        }
+
+        // Request Photo Library Add permission proactively so first save is seamless
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
+    }
+
+    private func discoverLenses() {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
+            mediaType: .video,
+            position: .back
+        )
+        let foundTypes = Set(discovery.devices.map { $0.deviceType })
+        let ordered = CameraLens.allCases.filter { foundTypes.contains($0.deviceType) }
+        DispatchQueue.main.async {
+            self.availableLenses = ordered.isEmpty ? [.wide] : ordered
+            if !self.availableLenses.contains(self.activeLens), let first = self.availableLenses.first {
+                self.activeLens = first
+            }
+        }
+    }
+
+    func startSession() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.videoInput == nil {
+                self.configureSession(for: self.activeLens)
+            }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            DispatchQueue.main.async {
+                self.isSessionRunning = self.session.isRunning
+                self.startTelemetryTimer()
+            }
+        }
+    }
+
+    func stopSession() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.turnOffTorchImmediate()
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            DispatchQueue.main.async {
+                self.isSessionRunning = false
+                self.telemetryTimer?.invalidate()
+                self.telemetryTimer = nil
+            }
+        }
+    }
+
+    private func configureSession(for lens: CameraLens) {
+        session.beginConfiguration()
+        session.sessionPreset = .photo
+
+        if let existingInput = videoInput {
+            session.removeInput(existingInput)
+            videoInput = nil
+        }
+
+        let targetDevice = AVCaptureDevice.default(lens.deviceType, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(for: .video)
+
+        guard let device = targetDevice,
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            session.commitConfiguration()
+            DispatchQueue.main.async {
+                self.showStatus("Gagal mengakses lensa \(lens.rawValue)")
+            }
+            return
+        }
+
+        session.addInput(input)
+        self.videoInput = input
+        self.videoDevice = device
+
+        if !session.outputs.contains(photoOutput) && session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+            photoOutput.maxPhotoQualityPrioritization = .balanced
+        }
+
+        // Disable geometric distortion correction slowdown if needed? Keep default for clean UltraWide photos.
+        session.commitConfiguration()
+
+        updateHardwareCapabilities(from: device)
+        applyLiveSettingsOnSessionQueue(device: device)
+    }
+
+    private func updateHardwareCapabilities(from device: AVCaptureDevice) {
+        let format = device.activeFormat
+        let minDur = max(0.0001, CMTimeGetSeconds(format.minExposureDuration))
+        let maxDur = max(minDur, CMTimeGetSeconds(format.maxExposureDuration))
+        let minIso = format.minISO
+        let maxIso = format.maxISO
+        let manualFocusOK = device.isLockingFocusWithCustomLensPositionSupported
+        let torchOK = device.hasTorch
+        let maxZoom = min(device.activeFormat.videoMaxZoomFactor, 8.0)
+
+        DispatchQueue.main.async {
+            self.minShutterSeconds = minDur
+            self.maxShutterSeconds = maxDur
+            self.minISO = minIso
+            self.maxISO = maxIso
+            self.supportsManualFocus = manualFocusOK
+            self.supportsTorch = torchOK
+            self.currentZoomFactor = 1.0
+            self.maxZoomFactor = max(1.0, maxZoom)
+
+            if self.shutterSeconds < minDur || self.shutterSeconds > maxDur {
+                self.shutterSeconds = min(max(self.shutterSeconds, minDur), maxDur)
+            }
+            if self.iso < minIso || self.iso > maxIso {
+                self.iso = min(max(self.iso, minIso), maxIso)
+            }
+            if !manualFocusOK && self.isManualFocus {
+                self.isManualFocus = false
+            }
+        }
+    }
+
+    // MARK: - Lens Switching & Zoom
+    func switchLens(to lens: CameraLens) {
+        guard !isCapturing, lens != activeLens, availableLenses.contains(lens) else { return }
+        activeLens = lens
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.turnOffTorchImmediate()
+            self.configureSession(for: lens)
+            DispatchQueue.main.async {
+                self.showStatus("Lensa \(lens.rawValue) (\(lens.focalLabel)) · Max \(ShutterFormatter.format(self.maxShutterSeconds))")
+            }
+        }
+    }
+
+    func setZoom(factor: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            let clamped = max(1.0, min(factor, min(device.activeFormat.videoMaxZoomFactor, 8.0)))
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = clamped
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.currentZoomFactor = clamped
+                }
+            } catch {
+                // Ignore transient zoom lock errors
+            }
+        }
+    }
+
+    // MARK: - Live Settings Application
+    func applyLiveCameraSettings() {
+        let manual = isManualExposure
+        let bright = brightViewfinder
+        let targetShutter = shutterSeconds
+        let targetISO = iso
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice, !self.isCapturing else { return }
+            self.configureExposure(
+                device: device,
+                manual: manual && !bright,
+                shutterSeconds: targetShutter,
+                iso: targetISO,
+                completion: nil
+            )
+        }
+    }
+
+    private func applyLiveSettingsOnSessionQueue(device: AVCaptureDevice) {
+        let manual = isManualExposure && !brightViewfinder
+        configureExposure(device: device, manual: manual, shutterSeconds: shutterSeconds, iso: iso, completion: nil)
+        applyFocusOnSessionQueue(device: device)
+        applyWhiteBalanceOnSessionQueue(device: device)
+        if modelingLightOn {
+            setTorchOnImmediate(level: torchLevel)
+        }
+    }
+
+    private func configureExposure(
+        device: AVCaptureDevice,
+        manual: Bool,
+        shutterSeconds: Double,
+        iso: Float,
+        completion: ((CMTime, Float) -> Void)?
+    ) {
+        do {
+            try device.lockForConfiguration()
+            if manual {
+                let minDur = device.activeFormat.minExposureDuration
+                let maxDur = device.activeFormat.maxExposureDuration
+                let requested = CMTimeMakeWithSeconds(shutterSeconds, preferredTimescale: 1_000_000)
+                let clampedDur = CMTimeClampToRange(requested, range: CMTimeRange(start: minDur, end: maxDur))
+                let clampedISO = max(device.activeFormat.minISO, min(iso, device.activeFormat.maxISO))
+
+                device.setExposureModeCustom(duration: clampedDur, iso: clampedISO) { _ in
+                    completion?(clampedDur, clampedISO)
+                }
+                device.unlockForConfiguration()
+            } else {
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+                completion?(device.exposureDuration, device.iso)
+            }
+        } catch {
+            completion?(device.exposureDuration, device.iso)
+        }
+    }
+
+    // MARK: - Focus & Tap-to-Focus
+    func applyFocusSettings() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            self.applyFocusOnSessionQueue(device: device)
+        }
+    }
+
+    private func applyFocusOnSessionQueue(device: AVCaptureDevice) {
+        let manual = isManualFocus
+        let position = max(0.0, min(1.0, focusLensPosition))
+
+        do {
+            try device.lockForConfiguration()
+            if manual && device.isLockingFocusWithCustomLensPositionSupported {
+                device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
+            } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore focus configuration error
+        }
+    }
+
+    func focusAt(devicePoint: CGPoint) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = devicePoint
+                    device.focusMode = .autoFocus
+                    DispatchQueue.main.async {
+                        self.suppressFocusApply = true
+                        self.isManualFocus = false
+                        self.suppressFocusApply = false
+                    }
+                }
+                if (!self.isManualExposure || self.brightViewfinder),
+                   device.isExposurePointOfInterestSupported,
+                   device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposurePointOfInterest = devicePoint
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+            } catch {
+                // Ignore
+            }
+        }
+    }
+
+    // MARK: - White Balance
+    func applyWhiteBalanceSettings() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            self.applyWhiteBalanceOnSessionQueue(device: device)
+        }
+    }
+
+    private func applyWhiteBalanceOnSessionQueue(device: AVCaptureDevice) {
+        let manual = isManualWB
+        let temp = wbTemperature
+        let tint = wbTint
+
+        do {
+            try device.lockForConfiguration()
+            if manual && device.isWhiteBalanceModeSupported(.locked) {
+                let tempAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: temp, tint: tint)
+                var gains = device.deviceWhiteBalanceGains(for: tempAndTint)
+                let maxGain = device.maxWhiteBalanceGain
+                gains.redGain = max(1.0, min(gains.redGain, maxGain))
+                gains.greenGain = max(1.0, min(gains.greenGain, maxGain))
+                gains.blueGain = max(1.0, min(gains.blueGain, maxGain))
+                device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+            } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore WB errors
+        }
+    }
+
+    // MARK: - Torch Helpers
+    private func setModelingLight(_ on: Bool) {
+        torchQueue.async { [weak self] in
+            guard let self else { return }
+            if on {
+                self.setTorchOnImmediate(level: self.torchLevel)
+            } else {
+                self.turnOffTorchImmediate()
+            }
+        }
+    }
+
+    func testTorchPulse() {
+        guard !isCapturing else { return }
+        let durationMs = torchPulseMs
+        let level = torchLevel
+        let wasModeling = modelingLightOn
+
+        torchQueue.async { [weak self] in
+            guard let self else { return }
+            self.setTorchOnImmediate(level: level)
+            self.torchQueue.asyncAfter(deadline: .now() + (durationMs / 1000.0)) { [weak self] in
+                guard let self else { return }
+                if !wasModeling {
+                    self.turnOffTorchImmediate()
+                }
+            }
+        }
+        showStatus("Test Pulse \(Int(durationMs))ms · \(Int(level * 100))%")
+    }
+
+    private func setTorchOnImmediate(level: Float) {
+        guard let device = videoDevice, device.hasTorch, device.isTorchAvailable else { return }
+        let clampedLevel = max(0.05, min(level, AVCaptureDevice.maxAvailableTorchLevel))
+        do {
+            try device.lockForConfiguration()
+            try device.setTorchModeOn(level: clampedLevel)
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore transient torch lock error
+        }
+    }
+
+    private func turnOffTorchImmediate() {
+        guard let device = videoDevice, device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.torchMode != .off {
+                device.torchMode = .off
+            }
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore
+        }
+    }
+
+    // MARK: - Presets
+    func applyPreset(_ preset: ShootingPreset) {
+        isManualExposure = preset.manualExposure
+        shutterSeconds = min(max(preset.shutterSeconds, minShutterSeconds), maxShutterSeconds)
+        iso = min(max(preset.iso, minISO), maxISO)
+        torchSyncMode = preset.syncMode
+        torchPulseMs = preset.pulseMs
+        torchLevel = preset.torchLevel
+        brightViewfinder = preset.brightViewfinder
+        applyLiveCameraSettings()
+        showStatus("Preset: \(preset.name)")
+    }
+
+    // MARK: - Capture Flow (with optional Self-Timer)
+    func triggerCapture() {
+        if countdownRemaining > 0 {
+            cancelCountdown()
+            return
+        }
+        guard !isCapturing else { return }
+
+        let delaySeconds = selfTimer.rawValue
+        if delaySeconds > 0 {
+            runCountdown(seconds: delaySeconds)
+        } else {
+            executeSlowSyncCapture()
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownWorkItem?.cancel()
+        countdownWorkItem = nil
+        countdownRemaining = 0
+        showStatus("Timer dibatalkan")
+    }
+
+    private func runCountdown(seconds: Int) {
+        countdownRemaining = seconds
+        scheduleNextCountdownTick()
+    }
+
+    private func scheduleNextCountdownTick() {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.countdownRemaining > 1 {
+                self.countdownRemaining -= 1
+                self.scheduleNextCountdownTick()
+            } else {
+                self.countdownRemaining = 0
+                self.executeSlowSyncCapture()
+            }
+        }
+        countdownWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
+    private func executeSlowSyncCapture() {
+        DispatchQueue.main.async {
+            self.isCapturing = true
+            self.captureProgress = 0.0
+        }
+
+        let manual = isManualExposure
+        let requestedShutter = shutterSeconds
+        let requestedISO = iso
+        let syncMode = torchSyncMode
+        let pulseMs = torchPulseMs
+        let level = torchLevel
+        let offsetMs = syncOffsetMs
+        let lens = activeLens
+        let restoreAuto = manual && brightViewfinder
+        let wasModeling = modelingLightOn
+        let format = photoFormat
+        let deviceOrientation = UIDevice.current.orientation
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else {
+                DispatchQueue.main.async { self?.isCapturing = false }
+                return
+            }
+
+            // If modeling light was on, turn it off briefly before pulsed capture so pulse is crisp
+            if wasModeling && (syncMode == .frontCurtain || syncMode == .rearCurtain || syncMode == .off) {
+                self.turnOffTorchImmediate()
+            }
+
+            self.configureExposure(
+                device: device,
+                manual: manual,
+                shutterSeconds: requestedShutter,
+                iso: requestedISO
+            ) { [weak self] appliedDuration, appliedISO in
+                guard let self else { return }
+                let effectiveSec = max(0.001, CMTimeGetSeconds(appliedDuration))
+
+                // Small settle delay when jumping from bright auto preview to manual exposure
+                let settleDelay = restoreAuto ? 0.06 : 0.015
+                self.sessionQueue.asyncAfter(deadline: .now() + settleDelay) { [weak self] in
+                    guard let self else { return }
+
+                    self.activeCaptureContext = CaptureContext(
+                        manualExposure: manual,
+                        effectiveShutterSeconds: effectiveSec,
+                        effectiveISO: appliedISO,
+                        lens: lens,
+                        syncMode: syncMode,
+                        pulseMs: pulseMs,
+                        torchLevel: level,
+                        offsetMs: offsetMs,
+                        restoreAutoAfterCapture: restoreAuto,
+                        restoreModelingLight: wasModeling
+                    )
+
+                    let settings = self.makePhotoSettings(format: format, manual: manual)
+
+                    if let connection = self.photoOutput.connection(with: .video) {
+                        self.applyOrientation(to: connection, deviceOrientation: deviceOrientation)
+                    }
+
+                    self.photoOutput.capturePhoto(with: settings, delegate: self)
+                }
+            }
+        }
+    }
+
+    private func makePhotoSettings(format: PhotoFormatOption, manual: Bool) -> AVCapturePhotoSettings {
+        let settings: AVCapturePhotoSettings
+        if format == .heif && photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        } else {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+        }
+
+        // Always keep native strobe flash OFF so it never clashes with manual exposure or torch pulse
+        settings.flashMode = .off
+
+        // CRITICAL: .speed prevents multi-frame fusion/Smart HDR from overriding manual slow shutter
+        if manual {
+            settings.photoQualityPrioritization = .speed
+        } else {
+            settings.photoQualityPrioritization = .balanced
+        }
+
+        return settings
+    }
+
+    private func applyOrientation(to connection: AVCaptureConnection, deviceOrientation: UIDeviceOrientation) {
+        if #available(iOS 17.0, *) {
+            let angle: CGFloat
+            switch deviceOrientation {
+            case .landscapeLeft: angle = 0
+            case .landscapeRight: angle = 180
+            case .portraitUpsideDown: angle = 270
+            default: angle = 90
+            }
+            if connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
+        } else {
+            let videoOrientation: AVCaptureVideoOrientation
+            switch deviceOrientation {
+            case .landscapeLeft: videoOrientation = .landscapeRight
+            case .landscapeRight: videoOrientation = .landscapeLeft
+            case .portraitUpsideDown: videoOrientation = .portraitUpsideDown
+            default: videoOrientation = .portrait
+            }
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = videoOrientation
+            }
+        }
+    }
+
+    // MARK: - Torch Pulse Synchronization Engine
+    private func scheduleTorchPulse(for context: CaptureContext) {
+        torchSafetyWorkItem?.cancel()
+
+        switch context.syncMode {
+        case .off:
+            return
+
+        case .continuous:
+            torchQueue.async { [weak self] in
+                self?.setTorchOnImmediate(level: context.torchLevel)
+            }
+            let safety = DispatchWorkItem { [weak self] in
+                self?.turnOffTorchImmediate()
+            }
+            torchSafetyWorkItem = safety
+            torchQueue.asyncAfter(deadline: .now() + context.effectiveShutterSeconds + 0.6, execute: safety)
+
+        case .frontCurtain:
+            let startDelaySec = max(0.0, context.offsetMs / 1000.0)
+            let pulseSec = max(0.015, context.pulseMs / 1000.0)
+
+            let fire = { [weak self] in
+                guard let self else { return }
+                self.setTorchOnImmediate(level: context.torchLevel)
+                self.torchQueue.asyncAfter(deadline: .now() + pulseSec) { [weak self] in
+                    self?.turnOffTorchImmediate()
+                }
+            }
+
+            if startDelaySec <= 0.001 {
+                torchQueue.async(execute: fire)
+            } else {
+                torchQueue.asyncAfter(deadline: .now() + startDelaySec, execute: fire)
+            }
+
+            let safety = DispatchWorkItem { [weak self] in
+                self?.turnOffTorchImmediate()
+            }
+            torchSafetyWorkItem = safety
+            torchQueue.asyncAfter(deadline: .now() + startDelaySec + pulseSec + 0.4, execute: safety)
+
+        case .rearCurtain:
+            let totalMs = context.effectiveShutterSeconds * 1000.0
+            let pulseMs = min(context.pulseMs, max(20.0, totalMs))
+            // Fire so the pulse finishes right as the shutter closes (+ user fine-tune offset)
+            let leadMs = max(0.0, totalMs - pulseMs + context.offsetMs)
+            let leadSec = leadMs / 1000.0
+            let pulseSec = max(0.015, pulseMs / 1000.0)
+
+            torchQueue.asyncAfter(deadline: .now() + leadSec) { [weak self] in
+                guard let self else { return }
+                self.setTorchOnImmediate(level: context.torchLevel)
+                self.torchQueue.asyncAfter(deadline: .now() + pulseSec) { [weak self] in
+                    self?.turnOffTorchImmediate()
+                }
+            }
+
+            let safety = DispatchWorkItem { [weak self] in
+                self?.turnOffTorchImmediate()
+            }
+            torchSafetyWorkItem = safety
+            torchQueue.asyncAfter(deadline: .now() + leadSec + pulseSec + 0.4, execute: safety)
+        }
+    }
+
+    // MARK: - Progress & Telemetry Timers
+    private func startCaptureProgress(duration: Double) {
+        DispatchQueue.main.async {
+            self.progressTimer?.invalidate()
+            guard duration >= 0.12 else {
+                self.captureProgress = 1.0
+                return
+            }
+            let startDate = Date()
+            self.captureProgress = 0.02
+            self.progressTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] timer in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                let elapsed = Date().timeIntervalSince(startDate)
+                let fraction = min(1.0, elapsed / duration)
+                self.captureProgress = fraction
+                if fraction >= 1.0 {
+                    timer.invalidate()
+                }
+            }
+        }
+    }
+
+    private func stopCaptureProgress() {
+        DispatchQueue.main.async {
+            self.progressTimer?.invalidate()
+            self.progressTimer = nil
+            self.captureProgress = 0.0
+        }
+    }
+
+    private func startTelemetryTimer() {
+        telemetryTimer?.invalidate()
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, let device = self.videoDevice, !self.isCapturing else { return }
+            let dur = CMTimeGetSeconds(device.exposureDuration)
+            let isoVal = device.iso
+            if dur.isFinite && dur > 0 {
+                self.liveShutterSeconds = dur
+                self.liveISO = isoVal
+            }
+        }
+    }
+
+    func showStatus(_ message: String) {
+        DispatchQueue.main.async {
+            self.statusClearWorkItem?.cancel()
+            self.statusMessage = message
+            let item = DispatchWorkItem { [weak self] in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    self?.statusMessage = nil
+                }
+            }
+            self.statusClearWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: item)
+        }
+    }
+
+    private func savePhotoDataToLibrary(_ data: Data, fallbackImage: UIImage) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async {
+                    self?.showStatus("Izin Galeri ditolak — foto tidak tersimpan")
+                }
+                return
+            }
+
+            PHPhotoLibrary.shared().performChanges({
+                let creationRequest = PHAssetCreationRequest.forAsset()
+                creationRequest.addResource(with: .photo, data: data, options: nil)
+            }) { [weak self] success, error in
+                DispatchQueue.main.async {
+                    if success {
+                        self?.showStatus("Tersimpan ke Galeri")
+                    } else {
+                        // Fallback if resource write fails
+                        UIImageWriteToSavedPhotosAlbum(fallbackImage, nil, nil, nil)
+                        self?.showStatus(error != nil ? "Tersimpan (fallback)" : "Tersimpan ke Galeri")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - AVCapturePhotoCaptureDelegate
+extension CameraManager: AVCapturePhotoCaptureDelegate {
+    func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        guard let context = activeCaptureContext else { return }
+        scheduleTorchPulse(for: context)
+        startCaptureProgress(duration: context.effectiveShutterSeconds)
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error {
+            showStatus("Gagal memproses foto: \(error.localizedDescription)")
+            return
+        }
+        guard let imageData = photo.fileDataRepresentation(),
+              let image = UIImage(data: imageData) else {
+            showStatus("Data foto kosong")
+            return
+        }
+
+        let ctx = activeCaptureContext
+        let shutterText = ShutterFormatter.format(ctx?.effectiveShutterSeconds ?? shutterSeconds)
+        let isoText = "ISO \(Int((ctx?.effectiveISO ?? iso).rounded()))"
+        let lensText = ctx?.lens.rawValue ?? activeLens.rawValue
+        let syncText: String
+        if let mode = ctx?.syncMode {
+            syncText = mode == .off ? "No Flash" : "\(mode.rawValue) \(Int(ctx?.pulseMs ?? torchPulseMs))ms"
+        } else {
+            syncText = torchSyncMode.rawValue
+        }
+
+        let shot = CapturedShotInfo(
+            image: image,
+            shutterText: shutterText,
+            isoText: isoText,
+            lensText: lensText,
+            syncText: syncText,
+            timestamp: Date()
+        )
+
+        DispatchQueue.main.async {
+            self.lastShot = shot
+        }
+
+        savePhotoDataToLibrary(imageData, fallbackImage: image)
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        let ctx = activeCaptureContext
+        activeCaptureContext = nil
+        torchSafetyWorkItem?.cancel()
+        stopCaptureProgress()
+
+        torchQueue.async { [weak self] in
+            guard let self else { return }
+            if ctx?.restoreModelingLight == true {
+                self.setTorchOnImmediate(level: self.torchLevel)
+            } else {
+                self.turnOffTorchImmediate()
+            }
+        }
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            if ctx?.restoreAutoAfterCapture == true {
+                self.configureExposure(device: device, manual: false, shutterSeconds: 0, iso: 0, completion: nil)
+            }
+            DispatchQueue.main.async {
+                self.isCapturing = false
+            }
+        }
+    }
+}
