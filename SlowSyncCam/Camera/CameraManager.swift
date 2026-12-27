@@ -749,21 +749,7 @@ final class CameraManager: NSObject, ObservableObject {
                 : clampedShutterSec
 
             let useBracket = (mode != .auto) && self.photoOutput.maxBracketedCapturePhotoCount >= 1
-
-            // Freeze live preview AE (0ms instant lock) when Bright VF is ON so the ISP/LTM
-            // doesn't panic and squash the tone curve when the LED torch lights up before shutter opens.
-            let shouldLockPreviewAE = (mode != .auto) && self.brightViewfinder
-            var lockedPreviewAE = false
-            if shouldLockPreviewAE && device.isExposureModeSupported(.locked) {
-                do {
-                    try device.lockForConfiguration()
-                    device.exposureMode = .locked
-                    device.unlockForConfiguration()
-                    lockedPreviewAE = true
-                } catch {
-                    lockedPreviewAE = false
-                }
-            }
+            let shouldDropBrightVF = (mode != .auto) && self.brightViewfinder
 
             let context = CaptureContext(
                 exposureMode: mode,
@@ -777,7 +763,7 @@ final class CameraManager: NSObject, ObservableObject {
                 effectiveFormat: effectiveFormat,
                 wasBracketCapture: useBracket,
                 hdrEnabled: hdrEnabled,
-                restoreAutoExposureAfterCapture: lockedPreviewAE,
+                restoreAutoExposureAfterCapture: shouldDropBrightVF,
                 restoreModelingLight: wasModeling
             )
 
@@ -814,7 +800,22 @@ final class CameraManager: NSObject, ObservableObject {
                 self.fireCaptureWithTimedTorch(settings: settings, context: context)
             }
 
-            if useBracket || mode == .auto {
+            if shouldDropBrightVF {
+                // Immediately turn Bright VF OFF into true .custom mode at targetISO before shooting,
+                // capped at <= 1/10s (100ms) so the ISP exits Bright-VF tone compression like WYSIWYG
+                // without incurring a 1-2 second slow-shutter switch delay!
+                let quickCustomSec = min(clampedShutterSec, 0.1)
+                self.configureExposure(
+                    device: device,
+                    manual: true,
+                    shutterSeconds: quickCustomSec,
+                    iso: targetISO
+                ) { _, _ in
+                    self.sessionQueue.async {
+                        launchCapture()
+                    }
+                }
+            } else if useBracket || mode == .auto {
                 launchCapture()
             } else {
                 self.configureExposure(
