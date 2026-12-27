@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
-    @State private var selectedTab: ControlTab? = .flash
+    @State private var selectedTab: ControlTab? = .shutter
     @State private var showPresetsSheet = false
     @State private var showPhotoPreview = false
     @State private var focusIndicatorPoint: CGPoint?
@@ -70,7 +70,6 @@ struct ContentView: View {
                     FocusReticleView(point: point)
                 }
 
-                // Top Status / Exposing Banner inside Viewfinder
                 VStack {
                     if camera.isCapturing {
                         HStack(spacing: 6) {
@@ -100,7 +99,6 @@ struct ContentView: View {
 
                     Spacer()
 
-                    // Expandable Control Drawer Overlaid Cleanly on Bottom of Viewfinder
                     if let tab = selectedTab {
                         ControlPanelView(camera: camera, activeTab: tab) {
                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -112,12 +110,10 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // Lens Switcher Pills
                     lensSwitcherBar
                         .padding(.bottom, 10)
                 }
 
-                // Self-Timer Countdown Overlay
                 if camera.countdownRemaining > 0 {
                     Text("\(camera.countdownRemaining)")
                         .font(.system(size: 96, weight: .bold, design: .rounded))
@@ -129,10 +125,8 @@ struct ContentView: View {
             .frame(maxWidth: .infinity)
             .layoutPriority(1)
 
-            // Parameter Tabs
             parameterTabBar
 
-            // Bottom Shutter Deck
             shutterDeck
         }
         .padding(.horizontal, 8)
@@ -141,24 +135,23 @@ struct ContentView: View {
 
     // MARK: - Top HUD
     private var topHUD: some View {
-        HStack(spacing: 8) {
-            // Live Exposure Readout Pill
+        HStack(spacing: 6) {
             HStack(spacing: 5) {
-                Text(camera.isManualExposure ? "M" : "A")
+                Text(camera.exposureMode.rawValue)
                     .font(.caption2.weight(.black))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
-                    .background(camera.isManualExposure ? Color.yellow : Color.white.opacity(0.2))
-                    .foregroundColor(camera.isManualExposure ? .black : .white)
+                    .background(modeBadgeColor)
+                    .foregroundColor(camera.exposureMode == .auto ? .white : .black)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
 
-                Text(ShutterFormatter.format(camera.isManualExposure ? camera.shutterSeconds : camera.liveShutterSeconds))
+                Text(ShutterFormatter.format(camera.exposureMode == .auto ? camera.liveShutterSeconds : camera.shutterSeconds))
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundColor(.white)
 
-                Text("ISO \(Int((camera.isManualExposure ? camera.iso : camera.liveISO).rounded()))")
+                Text(hudISOText)
                     .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundColor(.white.opacity(0.8))
+                    .foregroundColor(camera.exposureMode == .shutterPriority ? .cyan : .white.opacity(0.8))
 
                 if camera.activeLens == .wide || camera.activeLens == .telephoto {
                     Text(camera.isOISEnabled ? "OIS" : "OIS OFF")
@@ -177,7 +170,6 @@ struct ContentView: View {
 
             Spacer()
 
-            // Format Toggle
             Button {
                 camera.photoFormat = camera.photoFormat == .heif ? .jpeg : .heif
                 camera.showStatus("Format: \(camera.photoFormat.rawValue)")
@@ -191,7 +183,6 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
-            // Self-Timer Cycle
             Button {
                 let all = SelfTimerOption.allCases
                 if let idx = all.firstIndex(of: camera.selfTimer) {
@@ -214,7 +205,6 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
-            // Grid Toggle
             Button {
                 camera.showGrid.toggle()
             } label: {
@@ -226,7 +216,6 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
-            // Presets Button
             Button {
                 showPresetsSheet = true
             } label: {
@@ -240,6 +229,25 @@ struct ContentView: View {
         }
         .padding(.horizontal, 4)
         .padding(.top, 2)
+    }
+
+    private var modeBadgeColor: Color {
+        switch camera.exposureMode {
+        case .auto: return Color.white.opacity(0.22)
+        case .shutterPriority: return .cyan
+        case .manual: return .yellow
+        }
+    }
+
+    private var hudISOText: String {
+        switch camera.exposureMode {
+        case .auto:
+            return "ISO \(Int(camera.liveISO.rounded()))"
+        case .shutterPriority:
+            return "A·\(Int(camera.computedAutoISO.rounded()))"
+        case .manual:
+            return "ISO \(Int(camera.iso.rounded()))"
+        }
     }
 
     // MARK: - Lens Switcher
@@ -302,9 +310,13 @@ struct ContentView: View {
     private func valueSummary(for tab: ControlTab) -> String {
         switch tab {
         case .shutter:
-            return camera.isManualExposure ? ShutterFormatter.format(camera.shutterSeconds) : "Auto"
+            return camera.exposureMode == .auto ? "Auto" : ShutterFormatter.format(camera.shutterSeconds)
         case .iso:
-            return camera.isManualExposure ? "\(Int(camera.iso.rounded()))" : "Auto"
+            switch camera.exposureMode {
+            case .auto: return "Auto"
+            case .shutterPriority: return "A·\(Int(camera.computedAutoISO.rounded()))"
+            case .manual: return "\(Int(camera.iso.rounded()))"
+            }
         case .flash:
             switch camera.torchSyncMode {
             case .off: return "Off"
@@ -323,7 +335,6 @@ struct ContentView: View {
     // MARK: - Shutter Deck
     private var shutterDeck: some View {
         HStack {
-            // Thumbnail of Last Captured Photo
             Button {
                 if camera.lastShot != nil {
                     showPhotoPreview = true
@@ -352,7 +363,6 @@ struct ContentView: View {
 
             Spacer()
 
-            // Main Shutter Button with Live Slow-Shutter Progress Ring
             Button {
                 camera.triggerCapture()
             } label: {
@@ -385,7 +395,6 @@ struct ContentView: View {
 
             Spacer()
 
-            // Quick Torch Mode Cycle Shortcut
             Button {
                 let all = TorchSyncMode.allCases
                 if let idx = all.firstIndex(of: camera.torchSyncMode) {

@@ -18,11 +18,16 @@ struct PhotoPreviewSheet: View {
                         .padding(.horizontal, 8)
                     Spacer()
 
-                    HStack(spacing: 12) {
-                        metaBadge(shot.lensText, icon: "camera.aperture")
-                        metaBadge(shot.shutterText, icon: "timer")
-                        metaBadge(shot.isoText, icon: "dial.medium")
-                        metaBadge(shot.syncText, icon: "bolt.fill")
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            metaBadge(shot.lensText, icon: "camera.aperture")
+                            metaBadge(shot.shutterText, icon: "timer")
+                            metaBadge(shot.isoText, icon: "dial.medium")
+                        }
+                        HStack(spacing: 8) {
+                            metaBadge(shot.syncText, icon: "bolt.fill")
+                            metaBadge("Jeda: \(shot.timingText)", icon: "stopwatch")
+                        }
                     }
                     .padding(.horizontal, 12)
                     .padding(.bottom, 16)
@@ -53,7 +58,7 @@ struct PhotoPreviewSheet: View {
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundColor(.white)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .background(Color.white.opacity(0.12))
         .clipShape(Capsule())

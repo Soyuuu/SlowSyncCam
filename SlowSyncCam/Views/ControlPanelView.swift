@@ -7,7 +7,6 @@ struct ControlPanelView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Header row
             HStack {
                 Text(tabTitle)
                     .font(.caption.weight(.bold))
@@ -40,7 +39,7 @@ struct ControlPanelView: View {
         .padding(.vertical, 12)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.black.opacity(0.82))
+                .fill(Color.black.opacity(0.84))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .stroke(Color.white.opacity(0.14), lineWidth: 1)
@@ -51,23 +50,28 @@ struct ControlPanelView: View {
     private var tabTitle: String {
         switch activeTab {
         case .shutter: return "SHUTTER SPEED"
-        case .iso: return "ISO SENSITIVITY"
+        case .iso: return "ISO & AUTO ISO (S)"
         case .flash: return "TORCH PULSE SYNC"
         case .focus: return "MANUAL FOCUS"
         case .wb: return "WHITE BALANCE"
         }
     }
 
+    private var exposureModeBar: some View {
+        HStack(spacing: 5) {
+            ForEach(ExposureControlMode.allCases) { mode in
+                modeTogglePill(title: mode.label, isActive: camera.exposureMode == mode) {
+                    camera.exposureMode = mode
+                }
+            }
+        }
+    }
+
     // MARK: - Shutter Controls
     private var shutterControls: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                modeTogglePill(title: "AUTO", isActive: !camera.isManualExposure) {
-                    camera.isManualExposure = false
-                }
-                modeTogglePill(title: "MANUAL", isActive: camera.isManualExposure) {
-                    camera.isManualExposure = true
-                }
+            HStack(spacing: 6) {
+                exposureModeBar
 
                 Spacer()
 
@@ -77,27 +81,44 @@ struct ControlPanelView: View {
                     HStack(spacing: 4) {
                         Image(systemName: camera.brightViewfinder ? "eye.fill" : "eye.slash")
                             .font(.caption2)
-                        Text(camera.brightViewfinder ? "Bright VF" : "WYSIWYG")
+                        Text(camera.brightViewfinder ? "Bright" : "WYSIWYG")
                             .font(.caption2.weight(.semibold))
                     }
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(camera.brightViewfinder ? Color.yellow.opacity(0.22) : Color.white.opacity(0.12))
                     .foregroundColor(camera.brightViewfinder ? .yellow : .white.opacity(0.85))
                     .clipShape(Capsule())
                 }
-                .disabled(!camera.isManualExposure)
-                .opacity(camera.isManualExposure ? 1 : 0.45)
+                .disabled(camera.exposureMode == .auto)
+                .opacity(camera.exposureMode == .auto ? 0.45 : 1)
             }
 
-            if camera.isManualExposure {
+            if camera.exposureMode != .auto {
                 VStack(spacing: 6) {
                     HStack {
                         Text(ShutterFormatter.format(camera.shutterSeconds))
                             .font(.system(.title3, design: .monospaced).weight(.bold))
                             .foregroundColor(.white)
+
+                        if camera.exposureMode == .shutterPriority {
+                            Text("· A-ISO \(Int(camera.computedAutoISO.rounded()))")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundColor(.cyan)
+                            if camera.autoISOLimitState == .clippedMin {
+                                Text("OVER")
+                                    .font(.system(size: 9, weight: .black))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange)
+                                    .foregroundColor(.black)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
                         Spacer()
-                        Text("Range: \(ShutterFormatter.format(camera.minShutterSeconds)) – \(ShutterFormatter.format(camera.maxShutterSeconds))")
+
+                        Text("Max \(ShutterFormatter.format(camera.maxShutterSeconds))")
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(.white.opacity(0.55))
                     }
@@ -108,7 +129,7 @@ struct ControlPanelView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(validShutterPresets, id: \.self) { sec in
-                                let isSelected = abs(camera.shutterSeconds - sec) / max(sec, 0.001) < 0.08
+                                let isSelected = abs(camera.shutterSeconds - sec) / max(sec, 0.001) < 0.06
                                 Button {
                                     camera.shutterSeconds = sec
                                 } label: {
@@ -125,7 +146,7 @@ struct ControlPanelView: View {
                     }
                 }
             } else {
-                Text("Mode Auto aktif — kamera otomatis mengatur Shutter & ISO. Pindah ke MANUAL untuk slow shutter.")
+                Text("Mode AUTO aktif — pilih AUTO ISO untuk kunci shutter manual + ISO otomatis, atau MANUAL untuk kontrol penuh.")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.65))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -162,23 +183,69 @@ struct ControlPanelView: View {
         )
     }
 
-    // MARK: - ISO Controls
+    // MARK: - ISO & Auto ISO Controls
     private var isoControls: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                modeTogglePill(title: "AUTO", isActive: !camera.isManualExposure) {
-                    camera.isManualExposure = false
-                }
-                modeTogglePill(title: "MANUAL", isActive: camera.isManualExposure) {
-                    camera.isManualExposure = true
-                }
+            HStack(spacing: 6) {
+                exposureModeBar
                 Spacer()
-                Text("ISO \(Int(camera.iso.rounded()))")
-                    .font(.system(.headline, design: .monospaced).weight(.bold))
-                    .foregroundColor(.white)
+                if camera.exposureMode == .shutterPriority {
+                    Text("A-ISO \(Int(camera.computedAutoISO.rounded()))")
+                        .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                        .foregroundColor(.cyan)
+                } else if camera.exposureMode == .manual {
+                    Text("ISO \(Int(camera.iso.rounded()))")
+                        .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                        .foregroundColor(.white)
+                }
             }
 
-            if camera.isManualExposure {
+            switch camera.exposureMode {
+            case .shutterPriority:
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("EV Compensation")
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.75))
+
+                        if camera.autoISOLimitState == .clippedMin {
+                            Text("TERLALU TERANG (mentok min ISO)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.orange)
+                        } else if camera.autoISOLimitState == .clippedMax {
+                            Text("TERLALU GELAP (mentok max ISO)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.red)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            camera.evCompensation = -0.7
+                        } label: {
+                            Text(String(format: "%+.1f EV", camera.evCompensation))
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundColor(.cyan)
+                        }
+                    }
+
+                    Slider(value: $camera.evCompensation, in: -2.0...2.0, step: 0.1)
+                        .tint(.cyan)
+
+                    HStack(spacing: 6) {
+                        evQuickButton("-1.3", val: -1.3)
+                        evQuickButton("-0.7", val: -0.7)
+                        evQuickButton("0.0", val: 0.0)
+                        evQuickButton("+0.7", val: 0.7)
+                    }
+
+                    Text("Auto ISO mengukur cahaya sebelum flash menyala. EV -0.7 s/d -1.3 menjaga foto flash tetap stabil & nggak overexposed.")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.6))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+            case .manual:
                 Slider(value: isoLogBinding, in: 0...1)
                     .tint(.yellow)
 
@@ -200,12 +267,28 @@ struct ControlPanelView: View {
                         }
                     }
                 }
-            } else {
-                Text("ISO dikontrol otomatis (live: ISO \(Int(camera.liveISO.rounded()))). Pilih MANUAL untuk mengunci ISO rendah saat slow-sync flash.")
+
+            case .auto:
+                Text("Mode AUTO aktif (live: ISO \(Int(camera.liveISO.rounded()))). Pilih AUTO ISO untuk slow shutter manual dengan ISO otomatis.")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.65))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    private func evQuickButton(_ label: String, val: Float) -> some View {
+        let isSelected = abs(camera.evCompensation - val) < 0.06
+        return Button {
+            camera.evCompensation = val
+        } label: {
+            Text("\(label) EV")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(isSelected ? Color.cyan : Color.white.opacity(0.12))
+                .foregroundColor(isSelected ? .black : .white)
+                .clipShape(Capsule())
         }
     }
 
@@ -283,7 +366,7 @@ struct ControlPanelView: View {
 
                     VStack(spacing: 2) {
                         HStack {
-                            Text("Sync Fine-Tune")
+                            Text("Sync Fine-Tune (base 185ms)")
                                 .font(.caption2)
                                 .foregroundColor(.white.opacity(0.75))
                             Spacer()
@@ -292,10 +375,10 @@ struct ControlPanelView: View {
                             } label: {
                                 Text("\(camera.syncOffsetMs >= 0 ? "+" : "")\(Int(camera.syncOffsetMs)) ms")
                                     .font(.caption2.monospacedDigit().weight(.bold))
-                                    .foregroundColor(camera.syncOffsetMs == 0 ? .white.opacity(0.8) : .orange)
+                                    .foregroundColor(camera.syncOffsetMs == 0 ? .white.opacity(0.85) : .orange)
                             }
                         }
-                        Slider(value: $camera.syncOffsetMs, in: -150...150, step: 5)
+                        Slider(value: $camera.syncOffsetMs, in: -200...300, step: 5)
                             .tint(.orange)
                     }
                 }
@@ -458,8 +541,8 @@ struct ControlPanelView: View {
     private func modeTogglePill(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption2.weight(.bold))
-                .padding(.horizontal, 11)
+                .font(.system(size: 10, weight: .bold))
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(isActive ? Color.yellow : Color.white.opacity(0.12))
                 .foregroundColor(isActive ? .black : .white)

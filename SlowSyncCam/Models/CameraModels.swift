@@ -2,6 +2,22 @@ import AVFoundation
 import Foundation
 import UIKit
 
+enum ExposureControlMode: String, CaseIterable, Identifiable {
+    case auto = "A"
+    case shutterPriority = "S"
+    case manual = "M"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "AUTO"
+        case .shutterPriority: return "AUTO ISO"
+        case .manual: return "MANUAL"
+        }
+    }
+}
+
 enum CameraLens: String, CaseIterable, Identifiable {
     case ultraWide = "0.5×"
     case wide = "1×"
@@ -82,14 +98,21 @@ enum PhotoFormatOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum AutoISOLimitState {
+    case normal
+    case clippedMin // Scene too bright even at minISO
+    case clippedMax // Scene too dark even at maxISO
+}
+
 struct ShootingPreset: Identifiable {
     let id = UUID()
     let name: String
     let subtitle: String
     let icon: String
-    let manualExposure: Bool
+    let exposureMode: ExposureControlMode
     let shutterSeconds: Double
     let iso: Float
+    let evCompensation: Float
     let syncMode: TorchSyncMode
     let pulseMs: Double
     let torchLevel: Float
@@ -97,60 +120,65 @@ struct ShootingPreset: Identifiable {
 
     static let builtIn: [ShootingPreset] = [
         ShootingPreset(
-            name: "Street Rear-Sync",
-            subtitle: "1/4s · ISO 64 · Rear Pulse 75ms",
+            name: "Street Auto-ISO Rear",
+            subtitle: "1/8s · Auto ISO (-0.7 EV) · Rear 75ms",
             icon: "sparkles",
-            manualExposure: true,
-            shutterSeconds: 0.25,
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.125,
             iso: 64,
+            evCompensation: -0.7,
             syncMode: .rearCurtain,
             pulseMs: 75,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
-            name: "Party Freeze",
-            subtitle: "1/2s · ISO 50 · Front Pulse 55ms",
+            name: "Snap 1/10s Front Sync",
+            subtitle: "1/10s · Auto ISO (-0.7 EV) · Front 70ms",
             icon: "bolt.fill",
-            manualExposure: true,
-            shutterSeconds: 0.5,
-            iso: 50,
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.1,
+            iso: 64,
+            evCompensation: -0.7,
             syncMode: .frontCurtain,
-            pulseMs: 55,
+            pulseMs: 70,
+            torchLevel: 1.0,
+            brightViewfinder: true
+        ),
+        ShootingPreset(
+            name: "Party Freeze 1/4s",
+            subtitle: "1/4s · Auto ISO (-1.0 EV) · Front 60ms",
+            icon: "camera.aperture",
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.25,
+            iso: 50,
+            evCompensation: -1.0,
+            syncMode: .frontCurtain,
+            pulseMs: 60,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
             name: "Light Trail Drama",
-            subtitle: "1.0s · ISO 32 · Rear Pulse 90ms",
+            subtitle: "1.0s · Manual ISO 32 · Rear 90ms",
             icon: "rays",
-            manualExposure: true,
+            exposureMode: .manual,
             shutterSeconds: 1.0,
             iso: 32,
+            evCompensation: 0.0,
             syncMode: .rearCurtain,
             pulseMs: 90,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
-            name: "Fast Snap Flash",
-            subtitle: "1/15s · ISO 100 · Front Pulse 45ms",
-            icon: "camera.aperture",
-            manualExposure: true,
-            shutterSeconds: 1.0 / 15.0,
-            iso: 100,
-            syncMode: .frontCurtain,
-            pulseMs: 45,
-            torchLevel: 1.0,
-            brightViewfinder: true
-        ),
-        ShootingPreset(
             name: "Pure Long Exposure",
-            subtitle: "1.0s · ISO 50 · Torch Off",
+            subtitle: "1.0s · Auto ISO (0 EV) · Torch Off",
             icon: "moon.stars.fill",
-            manualExposure: true,
+            exposureMode: .shutterPriority,
             shutterSeconds: 1.0,
             iso: 50,
+            evCompensation: 0.0,
             syncMode: .off,
             pulseMs: 60,
             torchLevel: 1.0,
@@ -160,9 +188,10 @@ struct ShootingPreset: Identifiable {
             name: "Auto Casual",
             subtitle: "Auto Shutter & ISO · Torch Off",
             icon: "a.circle.fill",
-            manualExposure: false,
+            exposureMode: .auto,
             shutterSeconds: 1.0 / 60.0,
             iso: 100,
+            evCompensation: 0.0,
             syncMode: .off,
             pulseMs: 60,
             torchLevel: 1.0,
@@ -177,6 +206,7 @@ struct CapturedShotInfo {
     let isoText: String
     let lensText: String
     let syncText: String
+    let timingText: String
     let timestamp: Date
 }
 
@@ -187,6 +217,7 @@ enum ShutterFormatter {
         1.0 / 60.0,
         1.0 / 30.0,
         1.0 / 15.0,
+        1.0 / 10.0,
         1.0 / 8.0,
         1.0 / 4.0,
         1.0 / 2.0,
