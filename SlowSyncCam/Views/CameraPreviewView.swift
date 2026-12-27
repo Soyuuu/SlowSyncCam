@@ -1,12 +1,15 @@
 import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    let isVolumeShutterEnabled: Bool
     let onTapToFocus: (CGPoint, CGPoint) -> Void
     let onPinchZoom: (CGFloat) -> Void
     let onPinchEnded: () -> Void
+    let onVolumeDownShutter: () -> Void
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
@@ -20,12 +23,32 @@ struct CameraPreviewView: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
         view.addGestureRecognizer(pinch)
 
+        if #available(iOS 17.2, *) {
+            let coordinator = context.coordinator
+            let interaction = AVCaptureEventInteraction(
+                primary: { event in
+                    if event.phase == .began {
+                        coordinator.parent.onVolumeDownShutter()
+                    }
+                },
+                secondary: { _ in }
+            )
+            interaction.isEnabled = isVolumeShutterEnabled
+            view.addInteraction(interaction)
+            coordinator.captureInteractionStorage = interaction
+        }
+
         return view
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
+        context.coordinator.parent = self
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
+        }
+        if #available(iOS 17.2, *),
+           let interaction = context.coordinator.captureInteractionStorage as? AVCaptureEventInteraction {
+            interaction.isEnabled = isVolumeShutterEnabled
         }
     }
 
@@ -39,13 +62,13 @@ struct CameraPreviewView: UIViewRepresentable {
         }
 
         var previewLayer: AVCaptureVideoPreviewLayer {
-            // Safe because layerClass is AVCaptureVideoPreviewLayer
             return layer as! AVCaptureVideoPreviewLayer
         }
     }
 
     final class Coordinator: NSObject {
-        let parent: CameraPreviewView
+        var parent: CameraPreviewView
+        var captureInteractionStorage: Any?
 
         init(_ parent: CameraPreviewView) {
             self.parent = parent

@@ -48,6 +48,7 @@ struct ContentView: View {
             ZStack {
                 CameraPreviewView(
                     session: camera.session,
+                    isVolumeShutterEnabled: camera.isAuthorized && !showPresetsSheet && !showPhotoPreview,
                     onTapToFocus: { devicePoint, viewPoint in
                         camera.focusAt(devicePoint: devicePoint)
                         showFocusReticle(at: viewPoint)
@@ -57,6 +58,9 @@ struct ContentView: View {
                     },
                     onPinchEnded: {
                         baseZoomFactor = camera.currentZoomFactor
+                    },
+                    onVolumeDownShutter: {
+                        camera.triggerCapture()
                     }
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
