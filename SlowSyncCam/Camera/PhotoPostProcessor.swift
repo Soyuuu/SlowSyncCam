@@ -29,11 +29,11 @@ enum PhotoPostProcessor {
         let originalProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
         var image = baseImage
 
-        // Gentle Flash HDR: roll off bright flash speculars + soften deep shadows (auto wide radius = no halos)
+        // Gentle Flash HDR: roll off harsh flash highlights without washing out shadows
         if let hdrFilter = CIFilter(name: "CIHighlightShadowAdjust") {
             hdrFilter.setValue(image, forKey: kCIInputImageKey)
-            hdrFilter.setValue(0.78, forKey: "inputHighlightAmount")
-            hdrFilter.setValue(0.22, forKey: "inputShadowAmount")
+            hdrFilter.setValue(0.80, forKey: "inputHighlightAmount")
+            hdrFilter.setValue(0.05, forKey: "inputShadowAmount")
             if let out = hdrFilter.outputImage {
                 image = out
             }

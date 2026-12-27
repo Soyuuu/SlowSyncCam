@@ -153,6 +153,7 @@ final class CameraManager: NSObject, ObservableObject {
         let effectiveFormat: PhotoFormatOption
         let wasBracketCapture: Bool
         let hdrEnabled: Bool
+        let restoreAutoExposureAfterCapture: Bool
         let restoreModelingLight: Bool
     }
 
@@ -749,6 +750,21 @@ final class CameraManager: NSObject, ObservableObject {
 
             let useBracket = (mode != .auto) && self.photoOutput.maxBracketedCapturePhotoCount >= 1
 
+            // Freeze live preview AE (0ms instant lock) when Bright VF is ON so the ISP/LTM
+            // doesn't panic and squash the tone curve when the LED torch lights up before shutter opens.
+            let shouldLockPreviewAE = (mode != .auto) && self.brightViewfinder
+            var lockedPreviewAE = false
+            if shouldLockPreviewAE && device.isExposureModeSupported(.locked) {
+                do {
+                    try device.lockForConfiguration()
+                    device.exposureMode = .locked
+                    device.unlockForConfiguration()
+                    lockedPreviewAE = true
+                } catch {
+                    lockedPreviewAE = false
+                }
+            }
+
             let context = CaptureContext(
                 exposureMode: mode,
                 effectiveShutterSeconds: effectiveSec,
@@ -761,6 +777,7 @@ final class CameraManager: NSObject, ObservableObject {
                 effectiveFormat: effectiveFormat,
                 wasBracketCapture: useBracket,
                 hdrEnabled: hdrEnabled,
+                restoreAutoExposureAfterCapture: lockedPreviewAE,
                 restoreModelingLight: wasModeling
             )
 
@@ -1254,6 +1271,20 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 self.setTorchOnImmediate(level: self.torchLevel)
             } else {
                 self.turnOffTorchImmediate()
+            }
+        }
+
+        if ctx?.restoreAutoExposureAfterCapture == true {
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.videoDevice,
+                      device.isExposureModeSupported(.continuousAutoExposure) else { return }
+                do {
+                    try device.lockForConfiguration()
+                    device.exposureMode = .continuousAutoExposure
+                    device.unlockForConfiguration()
+                } catch {
+                    // Ignore transient restore error
+                }
             }
         }
 
