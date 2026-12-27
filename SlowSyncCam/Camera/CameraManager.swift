@@ -24,6 +24,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var maxISO: Float = 2000
     @Published var supportsManualFocus = true
     @Published var supportsTorch = true
+    @Published var isOISEnabled = true
     @Published var currentZoomFactor: CGFloat = 1.0
     @Published var maxZoomFactor: CGFloat = 6.0
 
@@ -56,8 +57,8 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     // Torch Pulse Controls
-    @Published var torchSyncMode: TorchSyncMode = .rearCurtain
-    @Published var torchPulseMs: Double = 75
+    @Published var torchSyncMode: TorchSyncMode = .frontCurtain
+    @Published var torchPulseMs: Double = 80
     @Published var torchLevel: Float = 1.0
     @Published var syncOffsetMs: Double = 0
     @Published var modelingLightOn = false {
@@ -109,6 +110,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var telemetryTimer: Timer?
     private var countdownWorkItem: DispatchWorkItem?
     private var progressTimer: Timer?
+    private var torchStartWorkItem: DispatchWorkItem?
+    private var torchStopWorkItem: DispatchWorkItem?
     private var torchSafetyWorkItem: DispatchWorkItem?
     private var activeCaptureContext: CaptureContext?
     private var statusClearWorkItem: DispatchWorkItem?
@@ -246,14 +249,17 @@ final class CameraManager: NSObject, ObservableObject {
             photoOutput.maxPhotoQualityPrioritization = .balanced
         }
 
-        // Disable geometric distortion correction slowdown if needed? Keep default for clean UltraWide photos.
+        if let connection = photoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
+            connection.preferredVideoStabilizationMode = (lens == .telephoto) ? .off : .standard
+        }
+
         session.commitConfiguration()
 
-        updateHardwareCapabilities(from: device)
+        updateHardwareCapabilities(from: device, lens: lens)
         applyLiveSettingsOnSessionQueue(device: device)
     }
 
-    private func updateHardwareCapabilities(from device: AVCaptureDevice) {
+    private func updateHardwareCapabilities(from device: AVCaptureDevice, lens: CameraLens) {
         let format = device.activeFormat
         let minDur = max(0.0001, CMTimeGetSeconds(format.minExposureDuration))
         let maxDur = max(minDur, CMTimeGetSeconds(format.maxExposureDuration))
@@ -262,6 +268,8 @@ final class CameraManager: NSObject, ObservableObject {
         let manualFocusOK = device.isLockingFocusWithCustomLensPositionSupported
         let torchOK = device.hasTorch
         let maxZoom = min(device.activeFormat.videoMaxZoomFactor, 8.0)
+        // 1x Wide keeps OIS ON; 2x Telephoto disables OIS; 0.5x Ultra-Wide has no OIS hardware
+        let oisActive = (lens == .wide) && photoOutput.isLensStabilizationDuringBracketedCaptureSupported
 
         DispatchQueue.main.async {
             self.minShutterSeconds = minDur
@@ -270,6 +278,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.maxISO = maxIso
             self.supportsManualFocus = manualFocusOK
             self.supportsTorch = torchOK
+            self.isOISEnabled = oisActive
             self.currentZoomFactor = 1.0
             self.maxZoomFactor = max(1.0, maxZoom)
 
@@ -294,7 +303,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.turnOffTorchImmediate()
             self.configureSession(for: lens)
             DispatchQueue.main.async {
-                self.showStatus("Lensa \(lens.rawValue) (\(lens.focalLabel)) · Max \(ShutterFormatter.format(self.maxShutterSeconds))")
+                let oisTag = lens == .telephoto ? "OIS OFF" : (self.isOISEnabled ? "OIS ON" : "No OIS")
+                self.showStatus("Lensa \(lens.rawValue) (\(lens.focalLabel)) · \(oisTag)")
             }
         }
     }
@@ -587,7 +597,6 @@ final class CameraManager: NSObject, ObservableObject {
         let level = torchLevel
         let offsetMs = syncOffsetMs
         let lens = activeLens
-        let restoreAuto = manual && brightViewfinder
         let wasModeling = modelingLightOn
         let format = photoFormat
         let deviceOrientation = UIDevice.current.orientation
@@ -598,51 +607,119 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
-            // If modeling light was on, turn it off briefly before pulsed capture so pulse is crisp
-            if wasModeling && (syncMode == .frontCurtain || syncMode == .rearCurtain || syncMode == .off) {
-                self.turnOffTorchImmediate()
+            self.cancelScheduledTorchTasks()
+
+            // Clamp manual parameters to active lens hardware range
+            let minDur = device.activeFormat.minExposureDuration
+            let maxDur = device.activeFormat.maxExposureDuration
+            let requestedDur = CMTimeMakeWithSeconds(requestedShutter, preferredTimescale: 1_000_000)
+            let clampedDur = CMTimeClampToRange(requestedDur, range: CMTimeRange(start: minDur, end: maxDur))
+            let clampedISO = max(device.activeFormat.minISO, min(requestedISO, device.activeFormat.maxISO))
+
+            let effectiveSec = manual
+                ? max(0.001, CMTimeGetSeconds(clampedDur))
+                : max(0.001, CMTimeGetSeconds(device.exposureDuration))
+            let effectiveISO = manual ? clampedISO : device.iso
+
+            let useBracket = manual && self.photoOutput.maxBracketedCapturePhotoCount >= 1
+
+            let context = CaptureContext(
+                manualExposure: manual,
+                effectiveShutterSeconds: effectiveSec,
+                effectiveISO: effectiveISO,
+                lens: lens,
+                syncMode: syncMode,
+                pulseMs: pulseMs,
+                torchLevel: level,
+                offsetMs: offsetMs,
+                restoreAutoAfterCapture: false,
+                restoreModelingLight: wasModeling
+            )
+
+            let launchCapture: () -> Void = { [weak self] in
+                guard let self else { return }
+
+                self.activeCaptureContext = context
+
+                let settings: AVCapturePhotoSettings
+                if useBracket {
+                    settings = self.makeManualBracketSettings(
+                        format: format,
+                        duration: clampedDur,
+                        iso: clampedISO,
+                        lens: lens
+                    )
+                } else {
+                    settings = self.makeStandardPhotoSettings(format: format, manual: manual, lens: lens)
+                }
+
+                if let connection = self.photoOutput.connection(with: .video) {
+                    self.applyOrientation(to: connection, deviceOrientation: deviceOrientation)
+                    if connection.isVideoStabilizationSupported {
+                        connection.preferredVideoStabilizationMode = (lens == .telephoto) ? .off : .standard
+                    }
+                }
+
+                self.fireCaptureWithTimedTorch(settings: settings, context: context)
             }
 
-            self.configureExposure(
-                device: device,
-                manual: manual,
-                shutterSeconds: requestedShutter,
-                iso: requestedISO
-            ) { [weak self] appliedDuration, appliedISO in
-                guard let self else { return }
-                let effectiveSec = max(0.001, CMTimeGetSeconds(appliedDuration))
-
-                // Small settle delay when jumping from bright auto preview to manual exposure
-                let settleDelay = restoreAuto ? 0.06 : 0.015
-                self.sessionQueue.asyncAfter(deadline: .now() + settleDelay) { [weak self] in
-                    guard let self else { return }
-
-                    self.activeCaptureContext = CaptureContext(
-                        manualExposure: manual,
-                        effectiveShutterSeconds: effectiveSec,
-                        effectiveISO: appliedISO,
-                        lens: lens,
-                        syncMode: syncMode,
-                        pulseMs: pulseMs,
-                        torchLevel: level,
-                        offsetMs: offsetMs,
-                        restoreAutoAfterCapture: restoreAuto,
-                        restoreModelingLight: wasModeling
-                    )
-
-                    let settings = self.makePhotoSettings(format: format, manual: manual)
-
-                    if let connection = self.photoOutput.connection(with: .video) {
-                        self.applyOrientation(to: connection, deviceOrientation: deviceOrientation)
+            // Using 1-shot AVCapturePhotoBracketSettings skips setExposureModeCustom completely,
+            // eliminating the 1-2 second exposure-switch delay before capture begins!
+            if useBracket || !manual {
+                launchCapture()
+            } else {
+                // Rare fallback if a device doesn't support bracketed capture
+                self.configureExposure(
+                    device: device,
+                    manual: true,
+                    shutterSeconds: requestedShutter,
+                    iso: requestedISO
+                ) { _, _ in
+                    self.sessionQueue.async {
+                        launchCapture()
                     }
-
-                    self.photoOutput.capturePhoto(with: settings, delegate: self)
                 }
             }
         }
     }
 
-    private func makePhotoSettings(format: PhotoFormatOption, manual: Bool) -> AVCapturePhotoSettings {
+    private func makeManualBracketSettings(
+        format: PhotoFormatOption,
+        duration: CMTime,
+        iso: Float,
+        lens: CameraLens
+    ) -> AVCapturePhotoBracketSettings {
+        let processedFormat: [String: Any]
+        if format == .heif && photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            processedFormat = [AVVideoCodecKey: AVVideoCodecType.hevc]
+        } else {
+            processedFormat = [AVVideoCodecKey: AVVideoCodecType.jpeg]
+        }
+
+        let manualExposure = AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+            exposureDuration: duration,
+            iso: iso
+        )
+
+        let bracketSettings = AVCapturePhotoBracketSettings(
+            rawPixelFormatType: 0,
+            processedFormat: processedFormat,
+            bracketedSettings: [manualExposure]
+        )
+
+        // OIS control: ON for 1x Wide, OFF for 2x Telephoto
+        if photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
+            bracketSettings.isLensStabilizationEnabled = (lens != .telephoto)
+        }
+
+        return bracketSettings
+    }
+
+    private func makeStandardPhotoSettings(
+        format: PhotoFormatOption,
+        manual: Bool,
+        lens: CameraLens
+    ) -> AVCapturePhotoSettings {
         let settings: AVCapturePhotoSettings
         if format == .heif && photoOutput.availablePhotoCodecTypes.contains(.hevc) {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
@@ -650,17 +727,116 @@ final class CameraManager: NSObject, ObservableObject {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         }
 
-        // Always keep native strobe flash OFF so it never clashes with manual exposure or torch pulse
         settings.flashMode = .off
 
-        // CRITICAL: .speed prevents multi-frame fusion/Smart HDR from overriding manual slow shutter
-        if manual {
+        // Disable multi-frame stabilization on 2x telephoto or manual mode
+        if manual || lens == .telephoto {
             settings.photoQualityPrioritization = .speed
         } else {
             settings.photoQualityPrioritization = .balanced
         }
 
         return settings
+    }
+
+    private func cancelScheduledTorchTasks() {
+        torchQueue.sync {
+            self.torchStartWorkItem?.cancel()
+            self.torchStartWorkItem = nil
+            self.torchStopWorkItem?.cancel()
+            self.torchStopWorkItem = nil
+            self.torchSafetyWorkItem?.cancel()
+            self.torchSafetyWorkItem = nil
+        }
+    }
+
+    /// Fires torch BEFORE capturePhoto for Front/Hold so LED is already at 100% brightness
+    /// when the sensor shutter opens, and times Rear Curtain from capture launch (not late willCapturePhotoFor).
+    private func fireCaptureWithTimedTorch(settings: AVCapturePhotoSettings, context: CaptureContext) {
+        let ledRampSec: Double = 0.035        // Physical LED ramp-up time (~35ms)
+        let pipelineLeadMs: Double = 55.0     // Typical ISP lead before shutter opens
+
+        switch context.syncMode {
+        case .off:
+            if context.restoreModelingLight {
+                turnOffTorchImmediate()
+            }
+            photoOutput.capturePhoto(with: settings, delegate: self)
+            startCaptureProgress(duration: context.effectiveShutterSeconds)
+
+        case .continuous:
+            // Turn LED ON first, let it reach 100% brightness, then capture while staying lit
+            setTorchOnImmediate(level: context.torchLevel)
+            sessionQueue.asyncAfter(deadline: .now() + ledRampSec) { [weak self] in
+                guard let self else { return }
+                self.photoOutput.capturePhoto(with: settings, delegate: self)
+                self.startCaptureProgress(duration: context.effectiveShutterSeconds)
+            }
+            let safety = DispatchWorkItem { [weak self] in
+                self?.turnOffTorchImmediate()
+            }
+            torchSafetyWorkItem = safety
+            torchQueue.asyncAfter(deadline: .now() + context.effectiveShutterSeconds + 1.0, execute: safety)
+
+        case .frontCurtain:
+            // Turn LED ON before shutter opens so subject is brightly lit at start of exposure,
+            // then cut LED off after pulseMs while the rest of slow shutter records light trails.
+            setTorchOnImmediate(level: context.torchLevel)
+            let cutoffSec = max(0.03, (pipelineLeadMs + context.pulseMs + context.offsetMs) / 1000.0)
+
+            sessionQueue.asyncAfter(deadline: .now() + ledRampSec) { [weak self] in
+                guard let self else { return }
+                self.photoOutput.capturePhoto(with: settings, delegate: self)
+                self.startCaptureProgress(duration: context.effectiveShutterSeconds)
+
+                let stopItem = DispatchWorkItem { [weak self] in
+                    self?.turnOffTorchImmediate()
+                }
+                self.torchStopWorkItem = stopItem
+                self.torchQueue.asyncAfter(deadline: .now() + cutoffSec, execute: stopItem)
+            }
+
+            let safety = DispatchWorkItem { [weak self] in
+                self?.turnOffTorchImmediate()
+            }
+            torchSafetyWorkItem = safety
+            torchQueue.asyncAfter(deadline: .now() + ledRampSec + cutoffSec + 0.5, execute: safety)
+
+        case .rearCurtain:
+            // Keep LED OFF at shutter start so ambient light trails record first,
+            // then fire LED right near the end of the shutter window before it closes.
+            if context.restoreModelingLight {
+                turnOffTorchImmediate()
+            }
+
+            let totalMs = context.effectiveShutterSeconds * 1000.0
+            let pulseMs = min(context.pulseMs, max(25.0, totalMs))
+            // Subtract LED ramp time (~30ms) so peak brightness hits the final pulseMs of exposure
+            let fireDelayMs = max(0.0, pipelineLeadMs + totalMs - pulseMs - 30.0 + context.offsetMs)
+            let fireDelaySec = fireDelayMs / 1000.0
+            let onDurationSec = (pulseMs + 30.0) / 1000.0
+
+            photoOutput.capturePhoto(with: settings, delegate: self)
+            startCaptureProgress(duration: context.effectiveShutterSeconds)
+
+            let startItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.setTorchOnImmediate(level: context.torchLevel)
+                let stopItem = DispatchWorkItem { [weak self] in
+                    self?.turnOffTorchImmediate()
+                }
+                self.torchStopWorkItem = stopItem
+                self.torchQueue.asyncAfter(deadline: .now() + onDurationSec, execute: stopItem)
+            }
+            torchStartWorkItem = startItem
+            torchQueue.asyncAfter(deadline: .now() + fireDelaySec, execute: startItem)
+
+            let safety = DispatchWorkItem { [weak self] in
+                self?.turnOffTorchImmediate()
+            }
+            torchSafetyWorkItem = safety
+            torchQueue.asyncAfter(deadline: .now() + fireDelaySec + onDurationSec + 0.5, execute: safety)
+        }
     }
 
     private func applyOrientation(to connection: AVCaptureConnection, deviceOrientation: UIDeviceOrientation) {
@@ -686,72 +862,6 @@ final class CameraManager: NSObject, ObservableObject {
             if connection.isVideoOrientationSupported {
                 connection.videoOrientation = videoOrientation
             }
-        }
-    }
-
-    // MARK: - Torch Pulse Synchronization Engine
-    private func scheduleTorchPulse(for context: CaptureContext) {
-        torchSafetyWorkItem?.cancel()
-
-        switch context.syncMode {
-        case .off:
-            return
-
-        case .continuous:
-            torchQueue.async { [weak self] in
-                self?.setTorchOnImmediate(level: context.torchLevel)
-            }
-            let safety = DispatchWorkItem { [weak self] in
-                self?.turnOffTorchImmediate()
-            }
-            torchSafetyWorkItem = safety
-            torchQueue.asyncAfter(deadline: .now() + context.effectiveShutterSeconds + 0.6, execute: safety)
-
-        case .frontCurtain:
-            let startDelaySec = max(0.0, context.offsetMs / 1000.0)
-            let pulseSec = max(0.015, context.pulseMs / 1000.0)
-
-            let fire = { [weak self] in
-                guard let self else { return }
-                self.setTorchOnImmediate(level: context.torchLevel)
-                self.torchQueue.asyncAfter(deadline: .now() + pulseSec) { [weak self] in
-                    self?.turnOffTorchImmediate()
-                }
-            }
-
-            if startDelaySec <= 0.001 {
-                torchQueue.async(execute: fire)
-            } else {
-                torchQueue.asyncAfter(deadline: .now() + startDelaySec, execute: fire)
-            }
-
-            let safety = DispatchWorkItem { [weak self] in
-                self?.turnOffTorchImmediate()
-            }
-            torchSafetyWorkItem = safety
-            torchQueue.asyncAfter(deadline: .now() + startDelaySec + pulseSec + 0.4, execute: safety)
-
-        case .rearCurtain:
-            let totalMs = context.effectiveShutterSeconds * 1000.0
-            let pulseMs = min(context.pulseMs, max(20.0, totalMs))
-            // Fire so the pulse finishes right as the shutter closes (+ user fine-tune offset)
-            let leadMs = max(0.0, totalMs - pulseMs + context.offsetMs)
-            let leadSec = leadMs / 1000.0
-            let pulseSec = max(0.015, pulseMs / 1000.0)
-
-            torchQueue.asyncAfter(deadline: .now() + leadSec) { [weak self] in
-                guard let self else { return }
-                self.setTorchOnImmediate(level: context.torchLevel)
-                self.torchQueue.asyncAfter(deadline: .now() + pulseSec) { [weak self] in
-                    self?.turnOffTorchImmediate()
-                }
-            }
-
-            let safety = DispatchWorkItem { [weak self] in
-                self?.turnOffTorchImmediate()
-            }
-            torchSafetyWorkItem = safety
-            torchQueue.asyncAfter(deadline: .now() + leadSec + pulseSec + 0.4, execute: safety)
         }
     }
 
@@ -845,9 +955,7 @@ final class CameraManager: NSObject, ObservableObject {
 // MARK: - AVCapturePhotoCaptureDelegate
 extension CameraManager: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
-        guard let context = activeCaptureContext else { return }
-        scheduleTorchPulse(for: context)
-        startCaptureProgress(duration: context.effectiveShutterSeconds)
+        // Torch pulse is already timed from capture launch so it never misses the exposure window.
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
@@ -891,7 +999,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let ctx = activeCaptureContext
         activeCaptureContext = nil
-        torchSafetyWorkItem?.cancel()
+        cancelScheduledTorchTasks()
         stopCaptureProgress()
 
         torchQueue.async { [weak self] in
@@ -903,14 +1011,8 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
         }
 
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoDevice else { return }
-            if ctx?.restoreAutoAfterCapture == true {
-                self.configureExposure(device: device, manual: false, shutterSeconds: 0, iso: 0, completion: nil)
-            }
-            DispatchQueue.main.async {
-                self.isCapturing = false
-            }
+        DispatchQueue.main.async {
+            self.isCapturing = false
         }
     }
 }

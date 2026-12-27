@@ -295,7 +295,7 @@ struct ControlPanelView: View {
                                     .foregroundColor(camera.syncOffsetMs == 0 ? .white.opacity(0.8) : .orange)
                             }
                         }
-                        Slider(value: $camera.syncOffsetMs, in: -80...150, step: 5)
+                        Slider(value: $camera.syncOffsetMs, in: -150...150, step: 5)
                             .tint(.orange)
                     }
                 }

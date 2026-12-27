@@ -143,7 +143,7 @@ struct ContentView: View {
     private var topHUD: some View {
         HStack(spacing: 8) {
             // Live Exposure Readout Pill
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Text(camera.isManualExposure ? "M" : "A")
                     .font(.caption2.weight(.black))
                     .padding(.horizontal, 5)
@@ -159,6 +159,16 @@ struct ContentView: View {
                 Text("ISO \(Int((camera.isManualExposure ? camera.iso : camera.liveISO).rounded()))")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundColor(.white.opacity(0.8))
+
+                if camera.activeLens == .wide || camera.activeLens == .telephoto {
+                    Text(camera.isOISEnabled ? "OIS" : "OIS OFF")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(camera.isOISEnabled ? Color.green.opacity(0.25) : Color.orange.opacity(0.28))
+                        .foregroundColor(camera.isOISEnabled ? .green : .orange)
+                        .clipShape(Capsule())
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
