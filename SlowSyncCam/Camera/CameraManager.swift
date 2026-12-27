@@ -24,6 +24,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var maxISO: Float = 2000
     @Published var supportsManualFocus = true
     @Published var supportsTorch = true
+    @Published var supportsRAW = true
     @Published var isOISEnabled = true
     @Published var currentZoomFactor: CGFloat = 1.0
     @Published var maxZoomFactor: CGFloat = 6.0
@@ -53,8 +54,6 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
     }
-    /// Exposure compensation (EV) used by Shutter Priority (Auto ISO).
-    /// Slightly negative (-0.7 EV) keeps ambient light controlled so flash-lit subjects don't blow out.
     @Published var evCompensation: Float = -0.7 {
         didSet {
             updateLiveAutoISO()
@@ -63,11 +62,17 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
     }
-    /// When enabled, viewfinder stays auto-exposed at 30fps so you can frame in dark rooms
-    /// and shoot instantly with 1-shot manual bracket.
+    /// Ceiling for Auto ISO so dark rooms don't spike to ISO 2000 and blow out flash-lit subjects.
+    @Published var maxAutoISO: AutoISOCapOption = .iso200 {
+        didSet { updateLiveAutoISO() }
+    }
+    /// Keeps live viewfinder bright at 30fps while framing; bracket capture stays instant.
     @Published var brightViewfinder = true {
         didSet { applyLiveCameraSettings() }
     }
+
+    // Flash HDR (Highlight Protection + Filmic Contrast toggle for HEIF/JPEG)
+    @Published var flashHDREnabled = true
 
     // Torch Pulse Controls
     @Published var torchSyncMode: TorchSyncMode = .frontCurtain
@@ -127,6 +132,8 @@ final class CameraManager: NSObject, ObservableObject {
     private var torchStopWorkItem: DispatchWorkItem?
     private var torchSafetyWorkItem: DispatchWorkItem?
     private var activeCaptureContext: CaptureContext?
+    private var pendingRawData: Data?
+    private var pendingProcessedData: Data?
     private var captureLaunchDate: Date?
     private var measuredWillCaptureMs: Int?
     private var statusClearWorkItem: DispatchWorkItem?
@@ -143,7 +150,9 @@ final class CameraManager: NSObject, ObservableObject {
         let pulseMs: Double
         let torchLevel: Float
         let offsetMs: Double
-        let restoreAutoWBAfterCapture: Bool
+        let effectiveFormat: PhotoFormatOption
+        let wasBracketCapture: Bool
+        let hdrEnabled: Bool
         let restoreModelingLight: Bool
     }
 
@@ -277,6 +286,14 @@ final class CameraManager: NSObject, ObservableObject {
         applyLiveSettingsOnSessionQueue(device: device)
     }
 
+    private func preferredRawPixelFormat() -> OSType? {
+        let formats = photoOutput.availableRawPhotoPixelFormatTypes
+        if let bayer = formats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }) {
+            return bayer
+        }
+        return formats.first
+    }
+
     private func updateHardwareCapabilities(from device: AVCaptureDevice, lens: CameraLens) {
         let format = device.activeFormat
         let minDur = max(0.0001, CMTimeGetSeconds(format.minExposureDuration))
@@ -285,6 +302,7 @@ final class CameraManager: NSObject, ObservableObject {
         let maxIso = format.maxISO
         let manualFocusOK = device.isLockingFocusWithCustomLensPositionSupported
         let torchOK = device.hasTorch
+        let rawOK = !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         let maxZoom = min(device.activeFormat.videoMaxZoomFactor, 8.0)
         let oisActive = (lens == .wide) && photoOutput.isLensStabilizationDuringBracketedCaptureSupported
 
@@ -295,6 +313,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.maxISO = maxIso
             self.supportsManualFocus = manualFocusOK
             self.supportsTorch = torchOK
+            self.supportsRAW = rawOK
             self.isOISEnabled = oisActive
             self.currentZoomFactor = 1.0
             self.maxZoomFactor = max(1.0, maxZoom)
@@ -312,40 +331,48 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Auto ISO Calculation (Shutter Priority / EV Reciprocity)
+    // MARK: - Auto ISO Calculation (Shutter Priority + Max Auto ISO Cap)
     private func computeAutoISO(
         for device: AVCaptureDevice,
         targetShutter: Double,
-        evBias: Float
+        evBias: Float,
+        isoCapOption: AutoISOCapOption
     ) -> (iso: Float, state: AutoISOLimitState) {
         let liveDur = CMTimeGetSeconds(device.exposureDuration)
         let liveIso = Double(device.iso)
         let offset = Double(device.exposureTargetOffset)
 
+        let hwMin = device.activeFormat.minISO
+        let hwMax = device.activeFormat.maxISO
+        let effectiveMax = isoCapOption.floatValue.map { max(hwMin, min($0, hwMax)) } ?? hwMax
+
         guard liveDur.isFinite, liveDur > 0, liveIso.isFinite, liveIso > 0 else {
-            let fallback = min(max(64, device.activeFormat.minISO), device.activeFormat.maxISO)
+            let fallback = min(max(64, hwMin), effectiveMax)
             return (fallback, .normal)
         }
 
-        // Neutral scene exposure product = liveDur * liveISO * 2^(-offset), then apply user's EV bias
         let desiredProduct = liveDur * liveIso * pow(2.0, Double(evBias) - offset)
         let rawISO = Float(desiredProduct / max(targetShutter, 0.0001))
 
-        let hwMin = device.activeFormat.minISO
-        let hwMax = device.activeFormat.maxISO
-
         if rawISO < hwMin * 0.85 {
             return (hwMin, .clippedMin)
+        } else if isoCapOption != .unlimited && rawISO > effectiveMax {
+            return (effectiveMax, .capped)
         } else if rawISO > hwMax * 1.15 {
             return (hwMax, .clippedMax)
         } else {
-            return (min(max(rawISO, hwMin), hwMax), .normal)
+            return (min(max(rawISO, hwMin), effectiveMax), .normal)
         }
     }
 
     private func updateLiveAutoISO() {
         guard let device = videoDevice, !isCapturing else { return }
-        let result = computeAutoISO(for: device, targetShutter: shutterSeconds, evBias: evCompensation)
+        let result = computeAutoISO(
+            for: device,
+            targetShutter: shutterSeconds,
+            evBias: evCompensation,
+            isoCapOption: maxAutoISO
+        )
         computedAutoISO = result.iso
         autoISOLimitState = result.state
     }
@@ -359,8 +386,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.turnOffTorchImmediate()
             self.configureSession(for: lens)
             DispatchQueue.main.async {
-                let oisTag = lens == .telephoto ? "OIS OFF" : (self.isOISEnabled ? "OIS ON" : "No OIS")
-                self.showStatus("Lensa \(lens.rawValue) (\(lens.focalLabel)) · \(oisTag)")
+                let rawTag = self.supportsRAW ? "RAW OK" : "No RAW"
+                self.showStatus("Lensa \(lens.rawValue) (\(lens.focalLabel)) · \(rawTag)")
             }
         }
     }
@@ -529,24 +556,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Locks current ambient AWB right before LED turns on so the preview AWB doesn't jump from LED glare.
-    private func lockCurrentWhiteBalanceForFlash(device: AVCaptureDevice) -> Bool {
-        guard !isManualWB, device.isWhiteBalanceModeSupported(.locked) else { return false }
-        do {
-            try device.lockForConfiguration()
-            var gains = device.deviceWhiteBalanceGains
-            let maxGain = device.maxWhiteBalanceGain
-            gains.redGain = max(1.0, min(gains.redGain, maxGain))
-            gains.greenGain = max(1.0, min(gains.greenGain, maxGain))
-            gains.blueGain = max(1.0, min(gains.blueGain, maxGain))
-            device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
-            device.unlockForConfiguration()
-            return true
-        } catch {
-            return false
-        }
-    }
-
     // MARK: - Torch Helpers
     private func setModelingLight(_ on: Bool) {
         torchQueue.async { [weak self] in
@@ -609,6 +618,7 @@ final class CameraManager: NSObject, ObservableObject {
         shutterSeconds = min(max(preset.shutterSeconds, minShutterSeconds), maxShutterSeconds)
         iso = min(max(preset.iso, minISO), maxISO)
         evCompensation = preset.evCompensation
+        maxAutoISO = preset.maxAutoISO
         torchSyncMode = preset.syncMode
         torchPulseMs = preset.pulseMs
         torchLevel = preset.torchLevel
@@ -618,7 +628,7 @@ final class CameraManager: NSObject, ObservableObject {
         showStatus("Preset: \(preset.name)")
     }
 
-    // MARK: - Capture Flow (with optional Self-Timer)
+    // MARK: - Capture Flow
     func triggerCapture() {
         if countdownRemaining > 0 {
             cancelCountdown()
@@ -671,13 +681,15 @@ final class CameraManager: NSObject, ObservableObject {
         let requestedShutter = shutterSeconds
         let manualISO = iso
         let evBias = evCompensation
+        let isoCap = maxAutoISO
         let syncMode = torchSyncMode
         let pulseMs = torchPulseMs
         let level = torchLevel
         let offsetMs = syncOffsetMs
         let lens = activeLens
         let wasModeling = modelingLightOn
-        let format = photoFormat
+        let requestedFormat = photoFormat
+        let hdrEnabled = flashHDREnabled
         let deviceOrientation = UIDevice.current.orientation
 
         sessionQueue.async { [weak self] in
@@ -688,6 +700,20 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.cancelScheduledTorchTasks()
             self.measuredWillCaptureMs = nil
+            self.pendingRawData = nil
+            self.pendingProcessedData = nil
+
+            // Resolve format (gracefully fallback to JPEG on 0.5x Ultra-Wide where RAW isn't supported)
+            let rawPixelFormat = requestedFormat.includesRAW ? self.preferredRawPixelFormat() : nil
+            let effectiveFormat: PhotoFormatOption
+            if requestedFormat.includesRAW && rawPixelFormat == nil {
+                effectiveFormat = .jpeg
+                DispatchQueue.main.async {
+                    self.showStatus("Lensa \(lens.rawValue) tidak dukung RAW → disimpan JPEG")
+                }
+            } else {
+                effectiveFormat = requestedFormat
+            }
 
             // 1. Clamp shutter to active lens hardware range
             let minDur = device.activeFormat.minExposureDuration
@@ -696,11 +722,16 @@ final class CameraManager: NSObject, ObservableObject {
             let clampedDur = CMTimeClampToRange(requestedDur, range: CMTimeRange(start: minDur, end: maxDur))
             let clampedShutterSec = max(0.001, CMTimeGetSeconds(clampedDur))
 
-            // 2. Compute Auto ISO from clean ambient metering BEFORE turning on LED torch
+            // 2. Compute capped Auto ISO from clean ambient metering BEFORE LED turns on
             let targetISO: Float
             switch mode {
             case .shutterPriority:
-                let metered = self.computeAutoISO(for: device, targetShutter: clampedShutterSec, evBias: evBias)
+                let metered = self.computeAutoISO(
+                    for: device,
+                    targetShutter: clampedShutterSec,
+                    evBias: evBias,
+                    isoCapOption: isoCap
+                )
                 targetISO = metered.iso
                 DispatchQueue.main.async {
                     self.computedAutoISO = metered.iso
@@ -711,9 +742,6 @@ final class CameraManager: NSObject, ObservableObject {
             case .auto:
                 targetISO = device.iso
             }
-
-            // 3. Lock ambient AWB before LED turns on to prevent inconsistent tone/brightness jumps
-            let lockedWBForFlash = (syncMode != .off) ? self.lockCurrentWhiteBalanceForFlash(device: device) : false
 
             let effectiveSec = (mode == .auto)
                 ? max(0.001, CMTimeGetSeconds(device.exposureDuration))
@@ -730,7 +758,9 @@ final class CameraManager: NSObject, ObservableObject {
                 pulseMs: pulseMs,
                 torchLevel: level,
                 offsetMs: offsetMs,
-                restoreAutoWBAfterCapture: lockedWBForFlash,
+                effectiveFormat: effectiveFormat,
+                wasBracketCapture: useBracket,
+                hdrEnabled: hdrEnabled,
                 restoreModelingLight: wasModeling
             )
 
@@ -742,13 +772,19 @@ final class CameraManager: NSObject, ObservableObject {
                 let settings: AVCapturePhotoSettings
                 if useBracket {
                     settings = self.makeManualBracketSettings(
-                        format: format,
+                        format: effectiveFormat,
+                        rawPixelFormat: rawPixelFormat,
                         duration: clampedDur,
                         iso: targetISO,
                         lens: lens
                     )
                 } else {
-                    settings = self.makeStandardPhotoSettings(format: format, manual: mode != .auto, lens: lens)
+                    settings = self.makeStandardPhotoSettings(
+                        format: effectiveFormat,
+                        rawPixelFormat: rawPixelFormat,
+                        manual: mode != .auto,
+                        lens: lens
+                    )
                 }
 
                 if let connection = self.photoOutput.connection(with: .video) {
@@ -780,29 +816,44 @@ final class CameraManager: NSObject, ObservableObject {
 
     private func makeManualBracketSettings(
         format: PhotoFormatOption,
+        rawPixelFormat: OSType?,
         duration: CMTime,
         iso: Float,
         lens: CameraLens
     ) -> AVCapturePhotoBracketSettings {
-        let processedFormat: [String: Any]
-        if format == .heif && photoOutput.availablePhotoCodecTypes.contains(.hevc) {
-            processedFormat = [AVVideoCodecKey: AVVideoCodecType.hevc]
-        } else {
-            processedFormat = [AVVideoCodecKey: AVVideoCodecType.jpeg]
-        }
-
         let manualExposure = AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
             exposureDuration: duration,
             iso: iso
         )
 
+        let rawType: OSType
+        let processedFormat: [String: Any]?
+
+        switch format {
+        case .raw:
+            rawType = rawPixelFormat ?? 0
+            processedFormat = rawPixelFormat != nil ? nil : [AVVideoCodecKey: AVVideoCodecType.jpeg]
+        case .rawPlusJpeg:
+            rawType = rawPixelFormat ?? 0
+            processedFormat = [AVVideoCodecKey: AVVideoCodecType.jpeg]
+        case .heif:
+            rawType = 0
+            if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+                processedFormat = [AVVideoCodecKey: AVVideoCodecType.hevc]
+            } else {
+                processedFormat = [AVVideoCodecKey: AVVideoCodecType.jpeg]
+            }
+        case .jpeg:
+            rawType = 0
+            processedFormat = [AVVideoCodecKey: AVVideoCodecType.jpeg]
+        }
+
         let bracketSettings = AVCapturePhotoBracketSettings(
-            rawPixelFormatType: 0,
+            rawPixelFormatType: rawType,
             processedFormat: processedFormat,
             bracketedSettings: [manualExposure]
         )
 
-        // OIS control: ON for 1x Wide, OFF for 2x Telephoto
         if photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
             bracketSettings.isLensStabilizationEnabled = (lens != .telephoto)
         }
@@ -812,19 +863,41 @@ final class CameraManager: NSObject, ObservableObject {
 
     private func makeStandardPhotoSettings(
         format: PhotoFormatOption,
+        rawPixelFormat: OSType?,
         manual: Bool,
         lens: CameraLens
     ) -> AVCapturePhotoSettings {
         let settings: AVCapturePhotoSettings
-        if format == .heif && photoOutput.availablePhotoCodecTypes.contains(.hevc) {
-            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-        } else {
+
+        switch format {
+        case .raw:
+            if let rawType = rawPixelFormat {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: rawType)
+            } else {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            }
+        case .rawPlusJpeg:
+            if let rawType = rawPixelFormat {
+                settings = AVCapturePhotoSettings(
+                    rawPixelFormatType: rawType,
+                    processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg]
+                )
+            } else {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            }
+        case .heif:
+            if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            } else {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            }
+        case .jpeg:
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         }
 
         settings.flashMode = .off
 
-        if manual || lens == .telephoto {
+        if format.includesRAW || manual || lens == .telephoto {
             settings.photoQualityPrioritization = .speed
         } else {
             settings.photoQualityPrioritization = .balanced
@@ -844,8 +917,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Fires torch with iPhone 11 Pro calibrated pipeline lead (~185ms) so Front/Rear/Hold
-    /// consistently land inside the real sensor shutter window.
     private func fireCaptureWithTimedTorch(settings: AVCapturePhotoSettings, context: CaptureContext) {
         let ledRampSec: Double = 0.030
         let pipelineLeadMs: Double = calibratedPipelineLeadMs
@@ -870,14 +941,10 @@ final class CameraManager: NSObject, ObservableObject {
             let safety = DispatchWorkItem { [weak self] in
                 self?.turnOffTorchImmediate()
             }
-            torchQueue.async {
-                self.torchSafetyWorkItem = safety
-            }
+            torchQueue.async { self.torchSafetyWorkItem = safety }
             torchQueue.asyncAfter(deadline: .now() + context.effectiveShutterSeconds + 1.2, execute: safety)
 
         case .frontCurtain:
-            // LED turns ON before capture so it is at 100% when the shutter opens (~185ms after capturePhoto),
-            // then turns OFF cleanly after pulseMs while the remaining shutter records light trails.
             setTorchOnImmediate(level: context.torchLevel)
             let cutoffSec = max(0.05, (pipelineLeadMs + context.pulseMs + context.offsetMs) / 1000.0)
 
@@ -890,23 +957,17 @@ final class CameraManager: NSObject, ObservableObject {
                 let stopItem = DispatchWorkItem { [weak self] in
                     self?.turnOffTorchImmediate()
                 }
-                self.torchQueue.async {
-                    self.torchStopWorkItem = stopItem
-                }
+                self.torchQueue.async { self.torchStopWorkItem = stopItem }
                 self.torchQueue.asyncAfter(deadline: .now() + cutoffSec, execute: stopItem)
             }
 
             let safety = DispatchWorkItem { [weak self] in
                 self?.turnOffTorchImmediate()
             }
-            torchQueue.async {
-                self.torchSafetyWorkItem = safety
-            }
+            torchQueue.async { self.torchSafetyWorkItem = safety }
             torchQueue.asyncAfter(deadline: .now() + ledRampSec + cutoffSec + 0.6, execute: safety)
 
         case .rearCurtain:
-            // LED stays OFF while ambient light trails record, then fires so peak brightness lands
-            // in the final pulseMs right before the shutter closes (~185ms + totalMs).
             if context.restoreModelingLight {
                 turnOffTorchImmediate()
             }
@@ -930,17 +991,13 @@ final class CameraManager: NSObject, ObservableObject {
                 self.torchStopWorkItem = stopItem
                 self.torchQueue.asyncAfter(deadline: .now() + onDurationSec, execute: stopItem)
             }
-            torchQueue.async {
-                self.torchStartWorkItem = startItem
-            }
+            torchQueue.async { self.torchStartWorkItem = startItem }
             torchQueue.asyncAfter(deadline: .now() + fireDelaySec, execute: startItem)
 
             let safety = DispatchWorkItem { [weak self] in
                 self?.turnOffTorchImmediate()
             }
-            torchQueue.async {
-                self.torchSafetyWorkItem = safety
-            }
+            torchQueue.async { self.torchSafetyWorkItem = safety }
             torchQueue.asyncAfter(deadline: .now() + fireDelaySec + onDurationSec + 0.6, execute: safety)
         }
     }
@@ -1019,7 +1076,14 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func savePhotoDataToLibrary(_ data: Data, fallbackImage: UIImage) {
+    // MARK: - Save HEIF / JPEG / RAW (.dng) / RAW+JPG to Photos
+    private func saveCapturedResources(
+        rawData: Data?,
+        processedData: Data?,
+        format: PhotoFormatOption
+    ) {
+        guard rawData != nil || processedData != nil else { return }
+
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
@@ -1028,16 +1092,64 @@ final class CameraManager: NSObject, ObservableObject {
                 return
             }
 
+            let tempDir = FileManager.default.temporaryDirectory
+            let baseID = UUID().uuidString
+            var dngURL: URL?
+            var jpgURL: URL?
+
+            do {
+                if let rawData {
+                    let url = tempDir.appendingPathComponent("\(baseID).dng")
+                    try rawData.write(to: url, options: .atomic)
+                    dngURL = url
+                }
+                if let processedData, dngURL != nil {
+                    let ext = (format == .heif) ? "heic" : "jpg"
+                    let url = tempDir.appendingPathComponent("\(baseID).\(ext)")
+                    try processedData.write(to: url, options: .atomic)
+                    jpgURL = url
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.showStatus("Gagal menyiapkan file: \(error.localizedDescription)")
+                }
+                return
+            }
+
             PHPhotoLibrary.shared().performChanges({
-                let creationRequest = PHAssetCreationRequest.forAsset()
-                creationRequest.addResource(with: .photo, data: data, options: nil)
+                let request = PHAssetCreationRequest.forAsset()
+
+                if let jpgURL, let dngURL {
+                    // Paired RAW + JPEG asset (shows RAW badge in Photos & Lightroom)
+                    let primaryOpts = PHAssetResourceCreationOptions()
+                    primaryOpts.shouldMoveFile = true
+                    request.addResource(with: .photo, fileURL: jpgURL, options: primaryOpts)
+
+                    let rawOpts = PHAssetResourceCreationOptions()
+                    rawOpts.shouldMoveFile = true
+                    request.addResource(with: .alternatePhoto, fileURL: dngURL, options: rawOpts)
+                } else if let dngURL {
+                    // Pure 12-bit Bayer DNG RAW
+                    let rawOpts = PHAssetResourceCreationOptions()
+                    rawOpts.shouldMoveFile = true
+                    request.addResource(with: .photo, fileURL: dngURL, options: rawOpts)
+                } else if let processedData {
+                    request.addResource(with: .photo, data: processedData, options: nil)
+                }
             }) { [weak self] success, error in
+                // Clean up temp files if move didn't consume them
+                if let dngURL { try? FileManager.default.removeItem(at: dngURL) }
+                if let jpgURL { try? FileManager.default.removeItem(at: jpgURL) }
+
                 DispatchQueue.main.async {
                     if success {
-                        self?.showStatus("Tersimpan ke Galeri")
+                        switch (rawData != nil, processedData != nil) {
+                        case (true, true): self?.showStatus("RAW + JPEG tersimpan ke Galeri")
+                        case (true, false): self?.showStatus("RAW (DNG) tersimpan ke Galeri")
+                        default: self?.showStatus("Tersimpan ke Galeri")
+                        }
                     } else {
-                        UIImageWriteToSavedPhotosAlbum(fallbackImage, nil, nil, nil)
-                        self?.showStatus(error != nil ? "Tersimpan (fallback)" : "Tersimpan ke Galeri")
+                        self?.showStatus("Gagal simpan: \(error?.localizedDescription ?? "Unknown")")
                     }
                 }
             }
@@ -1058,13 +1170,44 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             showStatus("Gagal memproses foto: \(error.localizedDescription)")
             return
         }
-        guard let imageData = photo.fileDataRepresentation(),
-              let image = UIImage(data: imageData) else {
+        guard let rawBytes = photo.fileDataRepresentation() else {
             showStatus("Data foto kosong")
             return
         }
 
         let ctx = activeCaptureContext
+
+        if photo.isRawPhoto {
+            pendingRawData = rawBytes
+
+            // For RAW-only mode, build preview thumbnail directly from DNG data
+            if ctx?.effectiveFormat == .raw, let previewImage = UIImage(data: rawBytes) {
+                publishLastShot(image: previewImage, context: ctx, formatLabel: "RAW DNG")
+            }
+        } else {
+            let isHEIF = (ctx?.effectiveFormat == .heif)
+            let finalBytes = PhotoPostProcessor.process(
+                data: rawBytes,
+                isHEIF: isHEIF,
+                wasBracketCapture: ctx?.wasBracketCapture ?? false,
+                hdrEnabled: ctx?.hdrEnabled ?? false
+            )
+            pendingProcessedData = finalBytes
+
+            if let previewImage = UIImage(data: finalBytes) {
+                let fmtText: String
+                if ctx?.effectiveFormat == .rawPlusJpeg {
+                    fmtText = (ctx?.hdrEnabled == true) ? "RAW+JPG · HDR" : "RAW+JPG"
+                } else {
+                    let base = isHEIF ? "HEIF" : "JPEG"
+                    fmtText = (ctx?.hdrEnabled == true) ? "\(base) · HDR" : base
+                }
+                publishLastShot(image: previewImage, context: ctx, formatLabel: fmtText)
+            }
+        }
+    }
+
+    private func publishLastShot(image: UIImage, context ctx: CaptureContext?, formatLabel: String) {
         let shutterText = ShutterFormatter.format(ctx?.effectiveShutterSeconds ?? shutterSeconds)
         let isoPrefix = (ctx?.exposureMode == .shutterPriority) ? "A-ISO" : "ISO"
         let isoText = "\(isoPrefix) \(Int((ctx?.effectiveISO ?? iso).rounded()))"
@@ -1083,6 +1226,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             isoText: isoText,
             lensText: lensText,
             syncText: syncText,
+            formatText: formatLabel,
             timingText: timingText,
             timestamp: Date()
         )
@@ -1090,13 +1234,16 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         DispatchQueue.main.async {
             self.lastShot = shot
         }
-
-        savePhotoDataToLibrary(imageData, fallbackImage: image)
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let ctx = activeCaptureContext
+        let rawData = pendingRawData
+        let processedData = pendingProcessedData
+
         activeCaptureContext = nil
+        pendingRawData = nil
+        pendingProcessedData = nil
         captureLaunchDate = nil
         cancelScheduledTorchTasks()
         stopCaptureProgress()
@@ -1110,11 +1257,14 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
         }
 
-        if ctx?.restoreAutoWBAfterCapture == true {
-            sessionQueue.async { [weak self] in
-                guard let self, let device = self.videoDevice else { return }
-                self.applyWhiteBalanceOnSessionQueue(device: device)
-            }
+        if error == nil {
+            saveCapturedResources(
+                rawData: rawData,
+                processedData: processedData,
+                format: ctx?.effectiveFormat ?? photoFormat
+            )
+        } else if let error {
+            showStatus("Capture error: \(error.localizedDescription)")
         }
 
         DispatchQueue.main.async {

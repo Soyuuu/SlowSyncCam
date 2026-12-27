@@ -135,7 +135,7 @@ struct ContentView: View {
 
     // MARK: - Top HUD
     private var topHUD: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             HStack(spacing: 5) {
                 Text(camera.exposureMode.rawValue)
                     .font(.caption2.weight(.black))
@@ -152,16 +152,6 @@ struct ContentView: View {
                 Text(hudISOText)
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundColor(camera.exposureMode == .shutterPriority ? .cyan : .white.opacity(0.8))
-
-                if camera.activeLens == .wide || camera.activeLens == .telephoto {
-                    Text(camera.isOISEnabled ? "OIS" : "OIS OFF")
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(camera.isOISEnabled ? Color.green.opacity(0.25) : Color.orange.opacity(0.28))
-                        .foregroundColor(camera.isOISEnabled ? .green : .orange)
-                        .clipShape(Capsule())
-                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -170,16 +160,40 @@ struct ContentView: View {
 
             Spacer()
 
+            // Flash HDR Toggle (Highlight Protection)
             Button {
-                camera.photoFormat = camera.photoFormat == .heif ? .jpeg : .heif
-                camera.showStatus("Format: \(camera.photoFormat.rawValue)")
+                camera.flashHDREnabled.toggle()
+                camera.showStatus(camera.flashHDREnabled ? "Flash HDR: ON (tahan highlight)" : "Flash HDR: OFF")
+            } label: {
+                Text("HDR")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(camera.flashHDREnabled ? .black : .white.opacity(0.75))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .background(camera.flashHDREnabled ? Color.yellow : Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .opacity(camera.photoFormat == .raw ? 0.45 : 1.0)
+
+            // Format Cycle: HEIF -> JPEG -> RAW -> RAW+
+            Button {
+                let all = PhotoFormatOption.allCases
+                if let idx = all.firstIndex(of: camera.photoFormat) {
+                    let next = all[(idx + 1) % all.count]
+                    camera.photoFormat = next
+                    if next.includesRAW && !camera.supportsRAW {
+                        camera.showStatus("\(next.descriptionLabel) (0.5× fallback JPEG)")
+                    } else {
+                        camera.showStatus("Format: \(next.descriptionLabel)")
+                    }
+                }
             } label: {
                 Text(camera.photoFormat.rawValue)
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 7)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(camera.photoFormat.includesRAW ? .black : .white)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.12))
+                    .background(camera.photoFormat.includesRAW ? Color.cyan : Color.white.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
@@ -195,11 +209,11 @@ struct ContentView: View {
                         .font(.caption)
                     if camera.selfTimer != .off {
                         Text(camera.selfTimer.label)
-                            .font(.caption2.weight(.bold))
+                            .font(.system(size: 10, weight: .bold))
                     }
                 }
                 .foregroundColor(camera.selfTimer == .off ? .white.opacity(0.8) : .yellow)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 5)
                 .background(Color.white.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -211,7 +225,7 @@ struct ContentView: View {
                 Image(systemName: "grid")
                     .font(.caption)
                     .foregroundColor(camera.showGrid ? .yellow : .white.opacity(0.75))
-                    .padding(6)
+                    .padding(5)
                     .background(Color.white.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
@@ -222,7 +236,7 @@ struct ContentView: View {
                 Image(systemName: "sparkles")
                     .font(.caption.weight(.bold))
                     .foregroundColor(.yellow)
-                    .padding(6)
+                    .padding(5)
                     .background(Color.yellow.opacity(0.18))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }

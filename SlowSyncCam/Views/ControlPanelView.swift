@@ -203,17 +203,43 @@ struct ControlPanelView: View {
             switch camera.exposureMode {
             case .shutterPriority:
                 VStack(spacing: 8) {
+                    // Max Auto ISO Cap (prevents dark rooms from blowing out flash shots!)
+                    HStack(spacing: 5) {
+                        Text("Max ISO")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.75))
+
+                        ForEach(AutoISOCapOption.allCases) { cap in
+                            let isSelected = camera.maxAutoISO == cap
+                            Button {
+                                camera.maxAutoISO = cap
+                            } label: {
+                                Text(cap.label)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                                    .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                                    .foregroundColor(isSelected ? .black : .white)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+
                     HStack {
-                        Text("EV Compensation")
+                        Text("EV Bias")
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.75))
 
                         if camera.autoISOLimitState == .clippedMin {
-                            Text("TERLALU TERANG (mentok min ISO)")
+                            Text("OVER (min ISO)")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(.orange)
+                        } else if camera.autoISOLimitState == .capped {
+                            Text("CAP \(camera.maxAutoISO.label) (aman flash)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.yellow)
                         } else if camera.autoISOLimitState == .clippedMax {
-                            Text("TERLALU GELAP (mentok max ISO)")
+                            Text("UNDER (max ISO)")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(.red)
                         }
@@ -238,11 +264,6 @@ struct ControlPanelView: View {
                         evQuickButton("0.0", val: 0.0)
                         evQuickButton("+0.7", val: 0.7)
                     }
-
-                    Text("Auto ISO mengukur cahaya sebelum flash menyala. EV -0.7 s/d -1.3 menjaga foto flash tetap stabil & nggak overexposed.")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.6))
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
             case .manual:

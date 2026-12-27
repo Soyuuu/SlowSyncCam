@@ -18,6 +18,24 @@ enum ExposureControlMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum AutoISOCapOption: Int, CaseIterable, Identifiable {
+    case iso100 = 100
+    case iso200 = 200
+    case iso400 = 400
+    case iso800 = 800
+    case unlimited = 0
+
+    var id: Int { rawValue }
+
+    var label: String {
+        rawValue == 0 ? "Max" : "\(rawValue)"
+    }
+
+    var floatValue: Float? {
+        rawValue == 0 ? nil : Float(rawValue)
+    }
+}
+
 enum CameraLens: String, CaseIterable, Identifiable {
     case ultraWide = "0.5×"
     case wide = "1×"
@@ -94,14 +112,30 @@ enum SelfTimerOption: Int, CaseIterable, Identifiable {
 enum PhotoFormatOption: String, CaseIterable, Identifiable {
     case heif = "HEIF"
     case jpeg = "JPEG"
+    case raw = "RAW"
+    case rawPlusJpeg = "RAW+"
 
     var id: String { rawValue }
+
+    var includesRAW: Bool {
+        self == .raw || self == .rawPlusJpeg
+    }
+
+    var descriptionLabel: String {
+        switch self {
+        case .heif: return "HEIF"
+        case .jpeg: return "JPEG"
+        case .raw: return "RAW (DNG 12-bit)"
+        case .rawPlusJpeg: return "RAW + JPEG"
+        }
+    }
 }
 
 enum AutoISOLimitState {
     case normal
     case clippedMin // Scene too bright even at minISO
-    case clippedMax // Scene too dark even at maxISO
+    case capped     // Hit user's Max Auto ISO ceiling (ideal for flash in dark rooms)
+    case clippedMax // Scene too dark even at hardware maxISO
 }
 
 struct ShootingPreset: Identifiable {
@@ -113,6 +147,7 @@ struct ShootingPreset: Identifiable {
     let shutterSeconds: Double
     let iso: Float
     let evCompensation: Float
+    let maxAutoISO: AutoISOCapOption
     let syncMode: TorchSyncMode
     let pulseMs: Double
     let torchLevel: Float
@@ -121,12 +156,13 @@ struct ShootingPreset: Identifiable {
     static let builtIn: [ShootingPreset] = [
         ShootingPreset(
             name: "Street Auto-ISO Rear",
-            subtitle: "1/8s · Auto ISO (-0.7 EV) · Rear 75ms",
+            subtitle: "1/8s · Auto ISO (Cap 200, -0.7 EV) · Rear 75ms",
             icon: "sparkles",
             exposureMode: .shutterPriority,
             shutterSeconds: 0.125,
             iso: 64,
             evCompensation: -0.7,
+            maxAutoISO: .iso200,
             syncMode: .rearCurtain,
             pulseMs: 75,
             torchLevel: 1.0,
@@ -134,25 +170,27 @@ struct ShootingPreset: Identifiable {
         ),
         ShootingPreset(
             name: "Snap 1/10s Front Sync",
-            subtitle: "1/10s · Auto ISO (-0.7 EV) · Front 70ms",
+            subtitle: "1/10s · Auto ISO (Cap 200, -0.7 EV) · Front 70ms",
             icon: "bolt.fill",
             exposureMode: .shutterPriority,
             shutterSeconds: 0.1,
             iso: 64,
             evCompensation: -0.7,
+            maxAutoISO: .iso200,
             syncMode: .frontCurtain,
             pulseMs: 70,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
-            name: "Party Freeze 1/4s",
-            subtitle: "1/4s · Auto ISO (-1.0 EV) · Front 60ms",
+            name: "Dark Room Flash Safe",
+            subtitle: "1/4s · Auto ISO (Cap 100, -1.0 EV) · Front 60ms",
             icon: "camera.aperture",
             exposureMode: .shutterPriority,
             shutterSeconds: 0.25,
             iso: 50,
             evCompensation: -1.0,
+            maxAutoISO: .iso100,
             syncMode: .frontCurtain,
             pulseMs: 60,
             torchLevel: 1.0,
@@ -166,6 +204,7 @@ struct ShootingPreset: Identifiable {
             shutterSeconds: 1.0,
             iso: 32,
             evCompensation: 0.0,
+            maxAutoISO: .iso200,
             syncMode: .rearCurtain,
             pulseMs: 90,
             torchLevel: 1.0,
@@ -173,12 +212,13 @@ struct ShootingPreset: Identifiable {
         ),
         ShootingPreset(
             name: "Pure Long Exposure",
-            subtitle: "1.0s · Auto ISO (0 EV) · Torch Off",
+            subtitle: "1.0s · Auto ISO (Cap 800, 0 EV) · Torch Off",
             icon: "moon.stars.fill",
             exposureMode: .shutterPriority,
             shutterSeconds: 1.0,
             iso: 50,
             evCompensation: 0.0,
+            maxAutoISO: .iso800,
             syncMode: .off,
             pulseMs: 60,
             torchLevel: 1.0,
@@ -192,6 +232,7 @@ struct ShootingPreset: Identifiable {
             shutterSeconds: 1.0 / 60.0,
             iso: 100,
             evCompensation: 0.0,
+            maxAutoISO: .unlimited,
             syncMode: .off,
             pulseMs: 60,
             torchLevel: 1.0,
@@ -206,6 +247,7 @@ struct CapturedShotInfo {
     let isoText: String
     let lensText: String
     let syncText: String
+    let formatText: String
     let timingText: String
     let timestamp: Date
 }

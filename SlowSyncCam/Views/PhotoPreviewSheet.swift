@@ -26,7 +26,8 @@ struct PhotoPreviewSheet: View {
                         }
                         HStack(spacing: 8) {
                             metaBadge(shot.syncText, icon: "bolt.fill")
-                            metaBadge("Jeda: \(shot.timingText)", icon: "stopwatch")
+                            metaBadge(shot.formatText, icon: "doc.richtext")
+                            metaBadge(shot.timingText, icon: "stopwatch")
                         }
                     }
                     .padding(.horizontal, 12)
