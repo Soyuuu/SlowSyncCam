@@ -1,4 +1,4 @@
-# SlowSync Cam (iOS) — v1.7.0
+# SlowSync Cam (iOS) — v1.8.0
 
 A lightweight SwiftUI & `AVFoundation` manual camera app for **slow shutter + torch pulse flash** (*front- & rear-curtain sync*), optimized for iPhone 11 Pro (iOS 17+).
 
@@ -10,7 +10,7 @@ A lightweight SwiftUI & `AVFoundation` manual camera app for **slow shutter + to
 - **Bright Viewfinder:** Keeps preview bright in low light, drops into `.custom` exposure on shutter press for natural tones, then auto-restores.
 - **RAW & Flash HDR:** `HEIF`, `JPEG`, `RAW` (12-bit Bayer `.dng`), and `RAW+` (`RAW + JPEG`), plus a toggleable soft **Flash HDR** highlight roll-off (EXIF preserved). *(Ultra-Wide `0.5×` automatically falls back to JPEG when RAW is selected.)*
 - **Manual Focus & WB:** AF tap-to-focus, manual focus slider, and Kelvin/Tint white balance.
-- **Auto-Save & Extras:** Persists all settings across restarts (`UserDefaults`), **Volume Down** hardware shutter shortcut (`AVCaptureEventInteraction`), 6 built-in presets, self-timer (`3s/10s`), rule-of-thirds grid, exposure progress ring, and shot preview with metadata.
+- **Auto-Save & Extras:** Persists all settings across restarts (`UserDefaults`), **Volume Down** hardware shutter shortcut (`AVCaptureEventInteraction`), built-in **Photos Gallery Browser** (swipe + 3-column grid, share, delete, RAW badge), 6 presets, self-timer (`3s/10s`), rule-of-thirds grid, and exposure progress ring.
 - **No-Mac CI Build:** Automated unsigned `.ipa` builds via GitHub Actions + XcodeGen, ready to sideload with Sideloadly / AltStore / SideStore.
 
 ## Build `.ipa` Without a Mac (GitHub Actions)

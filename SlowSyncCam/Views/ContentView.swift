@@ -33,9 +33,10 @@ struct ContentView: View {
             PresetsSheetView(camera: camera)
         }
         .sheet(isPresented: $showPhotoPreview) {
-            if let shot = camera.lastShot {
-                PhotoPreviewSheet(shot: shot)
-            }
+            PhotoPreviewSheet(sessionShots: camera.sessionShots)
+                .onDisappear {
+                    camera.loadLatestLibraryThumbnail()
+                }
         }
     }
 
@@ -354,20 +355,22 @@ struct ContentView: View {
     private var shutterDeck: some View {
         HStack {
             Button {
-                if camera.lastShot != nil {
-                    showPhotoPreview = true
-                }
+                showPhotoPreview = true
             } label: {
                 Group {
                     if let shot = camera.lastShot {
                         Image(uiImage: shot.image)
                             .resizable()
                             .scaledToFill()
+                    } else if let thumb = camera.latestLibraryThumbnail {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
                     } else {
                         ZStack {
                             Color.white.opacity(0.1)
-                            Image(systemName: "photo")
-                                .foregroundColor(.white.opacity(0.45))
+                            Image(systemName: "photo.on.rectangle")
+                                .foregroundColor(.white.opacity(0.55))
                         }
                     }
                 }

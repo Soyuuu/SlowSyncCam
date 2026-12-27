@@ -164,8 +164,10 @@ final class CameraManager: NSObject, ObservableObject {
         didSet { saveSettings() }
     }
 
-    // Last Capture
+    // Last Capture & Session History
     @Published var lastShot: CapturedShotInfo?
+    @Published var sessionShots: [CapturedShotInfo] = []
+    @Published var latestLibraryThumbnail: UIImage?
 
     // MARK: - Private Properties
     private let sessionQueue = DispatchQueue(label: "com.slowsynccam.session", qos: .userInitiated)
@@ -369,7 +371,36 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
+            if status == .authorized || status == .limited {
+                self?.loadLatestLibraryThumbnail()
+            }
+        }
+    }
+
+    func loadLatestLibraryThumbnail() {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.fetchLimit = 1
+            guard let asset = PHAsset.fetchAssets(with: .image, options: options).firstObject else { return }
+            let reqOpts = PHImageRequestOptions()
+            reqOpts.deliveryMode = .opportunistic
+            reqOpts.resizeMode = .fast
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 160, height: 160),
+                contentMode: .aspectFill,
+                options: reqOpts
+            ) { img, _ in
+                guard let img else { return }
+                DispatchQueue.main.async {
+                    self?.latestLibraryThumbnail = img
+                }
+            }
+        }
     }
 
     private func discoverLenses() {
@@ -1426,6 +1457,10 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
 
         DispatchQueue.main.async {
             self.lastShot = shot
+            self.sessionShots.insert(shot, at: 0)
+            if self.sessionShots.count > 50 {
+                self.sessionShots.removeLast()
+            }
         }
     }
 
