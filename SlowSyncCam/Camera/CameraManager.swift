@@ -17,7 +17,9 @@ final class CameraManager: NSObject, ObservableObject {
 
     // Lens & Hardware Ranges
     @Published var availableLenses: [CameraLens] = [.wide]
-    @Published var activeLens: CameraLens = .wide
+    @Published var activeLens: CameraLens = .wide {
+        didSet { saveSettings() }
+    }
     @Published var minShutterSeconds: Double = 1.0 / 4000.0
     @Published var maxShutterSeconds: Double = 1.0
     @Published var minISO: Float = 32
@@ -37,10 +39,16 @@ final class CameraManager: NSObject, ObservableObject {
 
     // Exposure Controls (Auto / Shutter Priority Auto-ISO / Full Manual)
     @Published var exposureMode: ExposureControlMode = .shutterPriority {
-        didSet { applyLiveCameraSettings() }
+        didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
+            applyLiveCameraSettings()
+        }
     }
     @Published var shutterSeconds: Double = 0.1 {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             updateLiveAutoISO()
             if exposureMode != .auto && !brightViewfinder {
                 applyLiveCameraSettings()
@@ -49,6 +57,8 @@ final class CameraManager: NSObject, ObservableObject {
     }
     @Published var iso: Float = 64 {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             if exposureMode == .manual && !brightViewfinder {
                 applyLiveCameraSettings()
             }
@@ -56,6 +66,8 @@ final class CameraManager: NSObject, ObservableObject {
     }
     @Published var evCompensation: Float = -0.7 {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             updateLiveAutoISO()
             if exposureMode == .shutterPriority && !brightViewfinder {
                 applyLiveCameraSettings()
@@ -64,21 +76,39 @@ final class CameraManager: NSObject, ObservableObject {
     }
     /// Ceiling for Auto ISO so dark rooms don't spike to ISO 2000 and blow out flash-lit subjects.
     @Published var maxAutoISO: AutoISOCapOption = .iso200 {
-        didSet { updateLiveAutoISO() }
+        didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
+            updateLiveAutoISO()
+        }
     }
-    /// Keeps live viewfinder bright at 30fps while framing; bracket capture stays instant.
+    /// Keeps live viewfinder bright at 30fps while framing; drops into custom exposure on shutter press.
     @Published var brightViewfinder = true {
-        didSet { applyLiveCameraSettings() }
+        didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
+            applyLiveCameraSettings()
+        }
     }
 
-    // Flash HDR (Highlight Protection + Filmic Contrast toggle for HEIF/JPEG)
-    @Published var flashHDREnabled = true
+    // Flash HDR (Highlight Protection toggle for HEIF/JPEG)
+    @Published var flashHDREnabled = true {
+        didSet { saveSettings() }
+    }
 
     // Torch Pulse Controls
-    @Published var torchSyncMode: TorchSyncMode = .frontCurtain
-    @Published var torchPulseMs: Double = 75
-    @Published var torchLevel: Float = 1.0
-    @Published var syncOffsetMs: Double = 0
+    @Published var torchSyncMode: TorchSyncMode = .frontCurtain {
+        didSet { saveSettings() }
+    }
+    @Published var torchPulseMs: Double = 75 {
+        didSet { saveSettings() }
+    }
+    @Published var torchLevel: Float = 1.0 {
+        didSet { saveSettings() }
+    }
+    @Published var syncOffsetMs: Double = 0 {
+        didSet { saveSettings() }
+    }
     @Published var modelingLightOn = false {
         didSet { setModelingLight(modelingLightOn) }
     }
@@ -87,34 +117,52 @@ final class CameraManager: NSObject, ObservableObject {
     private var suppressFocusApply = false
     @Published var isManualFocus = false {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             if !suppressFocusApply { applyFocusSettings() }
         }
     }
     @Published var focusLensPosition: Float = 0.5 {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             if isManualFocus { applyFocusSettings() }
         }
     }
 
     // White Balance Controls
     @Published var isManualWB = false {
-        didSet { applyWhiteBalanceSettings() }
+        didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
+            applyWhiteBalanceSettings()
+        }
     }
     @Published var wbTemperature: Float = 5200 {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             if isManualWB { applyWhiteBalanceSettings() }
         }
     }
     @Published var wbTint: Float = 0 {
         didSet {
+            guard !isLoadingSettings else { return }
+            saveSettings()
             if isManualWB { applyWhiteBalanceSettings() }
         }
     }
 
     // Utility Controls
-    @Published var selfTimer: SelfTimerOption = .off
-    @Published var photoFormat: PhotoFormatOption = .heif
-    @Published var showGrid = true
+    @Published var selfTimer: SelfTimerOption = .off {
+        didSet { saveSettings() }
+    }
+    @Published var photoFormat: PhotoFormatOption = .heif {
+        didSet { saveSettings() }
+    }
+    @Published var showGrid = true {
+        didSet { saveSettings() }
+    }
 
     // Last Capture
     @Published var lastShot: CapturedShotInfo?
@@ -157,10 +205,137 @@ final class CameraManager: NSObject, ObservableObject {
         let restoreModelingLight: Bool
     }
 
+    private var isLoadingSettings = false
+    private let defaults = UserDefaults.standard
+
+    private enum SettingsKey {
+        static let hasSaved = "slowsync.hasSavedSettings"
+        static let activeLens = "slowsync.activeLens"
+        static let exposureMode = "slowsync.exposureMode"
+        static let shutterSeconds = "slowsync.shutterSeconds"
+        static let iso = "slowsync.iso"
+        static let evCompensation = "slowsync.evCompensation"
+        static let maxAutoISO = "slowsync.maxAutoISO"
+        static let brightViewfinder = "slowsync.brightViewfinder"
+        static let flashHDREnabled = "slowsync.flashHDREnabled"
+        static let torchSyncMode = "slowsync.torchSyncMode"
+        static let torchPulseMs = "slowsync.torchPulseMs"
+        static let torchLevel = "slowsync.torchLevel"
+        static let syncOffsetMs = "slowsync.syncOffsetMs"
+        static let isManualFocus = "slowsync.isManualFocus"
+        static let focusLensPosition = "slowsync.focusLensPosition"
+        static let isManualWB = "slowsync.isManualWB"
+        static let wbTemperature = "slowsync.wbTemperature"
+        static let wbTint = "slowsync.wbTint"
+        static let selfTimer = "slowsync.selfTimer"
+        static let photoFormat = "slowsync.photoFormat"
+        static let showGrid = "slowsync.showGrid"
+    }
+
     override init() {
         super.init()
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        loadSavedSettings()
         discoverLenses()
+    }
+
+    private func loadSavedSettings() {
+        guard defaults.bool(forKey: SettingsKey.hasSaved) else { return }
+        isLoadingSettings = true
+        defer { isLoadingSettings = false }
+
+        if let raw = defaults.string(forKey: SettingsKey.activeLens), let lens = CameraLens(rawValue: raw) {
+            activeLens = lens
+        }
+        if let raw = defaults.string(forKey: SettingsKey.exposureMode), let mode = ExposureControlMode(rawValue: raw) {
+            exposureMode = mode
+        }
+        let savedShutter = defaults.double(forKey: SettingsKey.shutterSeconds)
+        if savedShutter > 0 {
+            shutterSeconds = savedShutter
+        }
+        let savedISO = defaults.float(forKey: SettingsKey.iso)
+        if savedISO > 0 {
+            iso = savedISO
+        }
+        if defaults.object(forKey: SettingsKey.evCompensation) != nil {
+            evCompensation = max(-2.0, min(2.0, defaults.float(forKey: SettingsKey.evCompensation)))
+        }
+        if defaults.object(forKey: SettingsKey.maxAutoISO) != nil,
+           let cap = AutoISOCapOption(rawValue: defaults.integer(forKey: SettingsKey.maxAutoISO)) {
+            maxAutoISO = cap
+        }
+        if defaults.object(forKey: SettingsKey.brightViewfinder) != nil {
+            brightViewfinder = defaults.bool(forKey: SettingsKey.brightViewfinder)
+        }
+        if defaults.object(forKey: SettingsKey.flashHDREnabled) != nil {
+            flashHDREnabled = defaults.bool(forKey: SettingsKey.flashHDREnabled)
+        }
+        if let raw = defaults.string(forKey: SettingsKey.torchSyncMode), let sync = TorchSyncMode(rawValue: raw) {
+            torchSyncMode = sync
+        }
+        let savedPulse = defaults.double(forKey: SettingsKey.torchPulseMs)
+        if savedPulse >= 20 && savedPulse <= 300 {
+            torchPulseMs = savedPulse
+        }
+        let savedLevel = defaults.float(forKey: SettingsKey.torchLevel)
+        if savedLevel >= 0.1 && savedLevel <= 1.0 {
+            torchLevel = savedLevel
+        }
+        if defaults.object(forKey: SettingsKey.syncOffsetMs) != nil {
+            syncOffsetMs = max(-200, min(300, defaults.double(forKey: SettingsKey.syncOffsetMs)))
+        }
+        if defaults.object(forKey: SettingsKey.isManualFocus) != nil {
+            isManualFocus = defaults.bool(forKey: SettingsKey.isManualFocus)
+        }
+        if defaults.object(forKey: SettingsKey.focusLensPosition) != nil {
+            focusLensPosition = max(0, min(1, defaults.float(forKey: SettingsKey.focusLensPosition)))
+        }
+        if defaults.object(forKey: SettingsKey.isManualWB) != nil {
+            isManualWB = defaults.bool(forKey: SettingsKey.isManualWB)
+        }
+        let savedTemp = defaults.float(forKey: SettingsKey.wbTemperature)
+        if savedTemp >= 2500 && savedTemp <= 8000 {
+            wbTemperature = savedTemp
+        }
+        if defaults.object(forKey: SettingsKey.wbTint) != nil {
+            wbTint = max(-50, min(50, defaults.float(forKey: SettingsKey.wbTint)))
+        }
+        if defaults.object(forKey: SettingsKey.selfTimer) != nil,
+           let timer = SelfTimerOption(rawValue: defaults.integer(forKey: SettingsKey.selfTimer)) {
+            selfTimer = timer
+        }
+        if let raw = defaults.string(forKey: SettingsKey.photoFormat), let fmt = PhotoFormatOption(rawValue: raw) {
+            photoFormat = fmt
+        }
+        if defaults.object(forKey: SettingsKey.showGrid) != nil {
+            showGrid = defaults.bool(forKey: SettingsKey.showGrid)
+        }
+    }
+
+    private func saveSettings() {
+        guard !isLoadingSettings else { return }
+        defaults.set(true, forKey: SettingsKey.hasSaved)
+        defaults.set(activeLens.rawValue, forKey: SettingsKey.activeLens)
+        defaults.set(exposureMode.rawValue, forKey: SettingsKey.exposureMode)
+        defaults.set(shutterSeconds, forKey: SettingsKey.shutterSeconds)
+        defaults.set(iso, forKey: SettingsKey.iso)
+        defaults.set(evCompensation, forKey: SettingsKey.evCompensation)
+        defaults.set(maxAutoISO.rawValue, forKey: SettingsKey.maxAutoISO)
+        defaults.set(brightViewfinder, forKey: SettingsKey.brightViewfinder)
+        defaults.set(flashHDREnabled, forKey: SettingsKey.flashHDREnabled)
+        defaults.set(torchSyncMode.rawValue, forKey: SettingsKey.torchSyncMode)
+        defaults.set(torchPulseMs, forKey: SettingsKey.torchPulseMs)
+        defaults.set(torchLevel, forKey: SettingsKey.torchLevel)
+        defaults.set(syncOffsetMs, forKey: SettingsKey.syncOffsetMs)
+        defaults.set(isManualFocus, forKey: SettingsKey.isManualFocus)
+        defaults.set(focusLensPosition, forKey: SettingsKey.focusLensPosition)
+        defaults.set(isManualWB, forKey: SettingsKey.isManualWB)
+        defaults.set(wbTemperature, forKey: SettingsKey.wbTemperature)
+        defaults.set(wbTint, forKey: SettingsKey.wbTint)
+        defaults.set(selfTimer.rawValue, forKey: SettingsKey.selfTimer)
+        defaults.set(photoFormat.rawValue, forKey: SettingsKey.photoFormat)
+        defaults.set(showGrid, forKey: SettingsKey.showGrid)
     }
 
     deinit {
