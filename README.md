@@ -1,30 +1,20 @@
-# SlowSync Cam (iOS)
+# SlowSync Cam (iOS) — v1.6.0
 
-Aplikasi kamera manual iOS berbasis SwiftUI & `AVFoundation` untuk memotret **Slow Shutter + Torch Pulse Flash** (Front-Curtain & Rear-Curtain Sync), dioptimalkan untuk **iPhone 11 Pro** (0.5× Ultra-Wide, 1× Wide, 2× Telephoto) dan iOS 17 – iOS 27+.
+A lightweight SwiftUI & `AVFoundation` manual camera app for **slow shutter + torch pulse flash** (*front- & rear-curtain sync*), optimized for iPhone 11 Pro (iOS 17+).
 
-## Fitur Utama
-- **Multi-Lensa**: Pindah cepat antara `0.5×` (13mm), `1×` (26mm), dan `2×` (52mm) + pinch-to-zoom.
-- **Manual Shutter & ISO**: Shutter hingga batas hardware lensa (1s di iPhone 11 Pro Wide), ISO manual hingga minISO (32), lengkap dengan mode **Bright Viewfinder** (layar tetap terang saat membidik di ruangan gelap, otomatis kunci manual tepat saat jepret).
-- **Torch Pulse Sync**:
-  - **Front-Curtain**: LED berkedip di awal shutter (subjek freeze dulu, trail cahaya mengikuti).
-  - **Rear-Curtain**: LED berkedip di akhir shutter (jejak cahaya dulu, subjek freeze di akhir).
-  - **Hold (Continuous)**: LED menyala selama shutter terbuka.
-  - **Off**: Pure manual long exposure.
-  - Atur **Pulse Duration** (`20ms – 300ms`), **LED Power** (`10% – 100%`), **Sync Fine-Tune** (`-80ms` s/d `+150ms`), tombol **Test Kedip**, dan **Senter Preview**.
-- **Manual Focus & Tap-to-Focus**: Fokus manual slider (Macro ↔ Infinity) untuk lensa yang mendukung + tap layar untuk AF.
-- **Manual White Balance**: Kontrol Kelvin (`2500K – 8000K`) & Tint.
-- **Preset Siap Pakai**: *Street Rear-Sync*, *Party Freeze*, *Light Trail Drama*, *Fast Snap Flash*, *Pure Long Exposure*.
-- **Utilitas**: Self-Timer (`3s / 10s`), Grid Rule-of-Thirds, pilihan format `HEIF / JPEG`, dan preview foto terakhir + EXIF.
+## Key Features
+- **Torch Pulse Sync:** `Front`, `Rear`, `Hold` (continuous), and `Off` modes with calibrated pre-shutter timing, `Pulse Duration` (20–300 ms), `LED Power` (10–100%), `Sync Fine-Tune` (-200 to +300 ms), test pulse, and modeling light.
+- **Multi-Lens:** Switch between `0.5×` (13mm), `1×` (26mm), and `2×` (52mm) with pinch-to-zoom.
+- **A / S / M Exposure Modes:** Full `Auto`, `Shutter Priority (Auto ISO)` with **EV Bias** (-2.0 to +2.0) and **Max Auto ISO Cap** (`100–800 / Max`) to prevent blown-out flash shots in dark rooms, and full `Manual`.
+- **Fast Manual Shutter:** Instant 1-shot bracketed capture (`AVCapturePhotoBracketSettings`) with quick presets including `1/10s`, `1/8s`, `1/4s`, `1/2s`, and `1s`.
+- **Bright Viewfinder:** Keeps preview bright in low light, drops into `.custom` exposure on shutter press for natural tones, then auto-restores.
+- **RAW & Flash HDR:** `HEIF`, `JPEG`, `RAW` (12-bit Bayer `.dng`), and `RAW+` (`RAW + JPEG`), plus a toggleable soft **Flash HDR** highlight roll-off (EXIF preserved). *(Ultra-Wide `0.5×` automatically falls back to JPEG when RAW is selected.)*
+- **Manual Focus & WB:** AF tap-to-focus, manual focus slider, and Kelvin/Tint white balance.
+- **Auto-Save & Extras:** Persists all settings across restarts (`UserDefaults`), 6 built-in presets, self-timer (`3s/10s`), rule-of-thirds grid, exposure progress ring, and shot preview with metadata.
+- **No-Mac CI Build:** Automated unsigned `.ipa` builds via GitHub Actions + XcodeGen, ready to sideload with Sideloadly / AltStore / SideStore.
 
-## Cara Build `.ipa` Tanpa Mac (GitHub Actions)
-1. Buat repository baru di GitHub (Public atau Private).
-2. Push isi folder `G:\Camera` ke repo tersebut:
-   ```powershell
-   cd G:\Camera
-   git branch -M main
-   git remote add origin https://github.com/<USERNAME>/<NAMA-REPO>.git
-   git push -u origin main
-   ```
-3. Buka tab **Actions** di GitHub → klik workflow **Build iOS IPA** → tunggu ~2 menit sampai selesai.
-4. Download file **SlowSyncCam-iOS-IPA** di bagian **Artifacts**, ekstrak `.zip`-nya untuk mendapatkan `SlowSyncCam.ipa`.
-5. Install `SlowSyncCam.ipa` ke iPhone menggunakan **Sideloadly**, **AltStore**, atau **SideStore**.
+## Build `.ipa` Without a Mac (GitHub Actions)
+1. Open the **Actions** tab on GitHub and select the latest **Build iOS IPA** workflow run.
+2. Under **Artifacts**, download **SlowSyncCam-iOS-IPA** and extract `SlowSyncCam.ipa`.
+3. Sideload `SlowSyncCam.ipa` onto your iPhone using **Sideloadly**, **AltStore**, or **SideStore**.
+4. Trust the developer profile in **Settings → General → VPN & Device Management**, then launch **SlowSync**.
