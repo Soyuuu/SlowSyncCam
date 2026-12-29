@@ -36,6 +36,36 @@ enum AutoISOCapOption: Int, CaseIterable, Identifiable {
     }
 }
 
+enum FlashEngine: String, CaseIterable, Identifiable {
+    case torchPulse = "Torch Pulse"
+    case trueStrobe = "True Strobe"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .torchPulse: return "Torch"
+        case .trueStrobe: return "Strobe"
+        }
+    }
+}
+
+enum StrobeBlendMode: String, CaseIterable, Identifiable {
+    case lighten = "Lighten"
+    case screen = "Screen"
+    case balanced = "Balanced"
+
+    var id: String { rawValue }
+
+    var description: String {
+        switch self {
+        case .lighten: return "Subjek strobe super tajam + jejak cahaya bersih"
+        case .screen: return "Efek glowing sinematik ala double-exposure film"
+        case .balanced: return "Motion blur lembut & jejak cahaya seimbang"
+        }
+    }
+}
+
 enum CameraLens: String, CaseIterable, Identifiable {
     case ultraWide = "0.5×"
     case wide = "1×"
@@ -133,9 +163,9 @@ enum PhotoFormatOption: String, CaseIterable, Identifiable {
 
 enum AutoISOLimitState {
     case normal
-    case clippedMin // Scene too bright even at minISO
-    case capped     // Hit user's Max Auto ISO ceiling (ideal for flash in dark rooms)
-    case clippedMax // Scene too dark even at hardware maxISO
+    case clippedMin
+    case capped
+    case clippedMax
 }
 
 struct ShootingPreset: Identifiable {
@@ -148,92 +178,113 @@ struct ShootingPreset: Identifiable {
     let iso: Float
     let evCompensation: Float
     let maxAutoISO: AutoISOCapOption
+    let flashEngine: FlashEngine
     let syncMode: TorchSyncMode
+    let strobeBlendMode: StrobeBlendMode
+    let strobeTrailIntensity: Double
     let pulseMs: Double
     let torchLevel: Float
     let brightViewfinder: Bool
 
     static let builtIn: [ShootingPreset] = [
         ShootingPreset(
-            name: "Street Auto-ISO Rear",
-            subtitle: "1/8s · Auto ISO (Cap 200, -0.7 EV) · Rear 75ms",
-            icon: "sparkles",
+            name: "True Strobe Rear Sync",
+            subtitle: "1/4s Trail → Hardware Flash Strobe · Lighten",
+            icon: "bolt.shield.fill",
             exposureMode: .shutterPriority,
-            shutterSeconds: 0.125,
+            shutterSeconds: 0.25,
             iso: 64,
             evCompensation: -0.7,
             maxAutoISO: .iso200,
+            flashEngine: .trueStrobe,
             syncMode: .rearCurtain,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.85,
             pulseMs: 75,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
-            name: "Snap 1/10s Front Sync",
-            subtitle: "1/10s · Auto ISO (Cap 200, -0.7 EV) · Front 70ms",
+            name: "True Strobe Party Freeze",
+            subtitle: "Hardware Flash Strobe → 1/2s Trail · Screen",
+            icon: "sparkles",
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.5,
+            iso: 64,
+            evCompensation: -1.0,
+            maxAutoISO: .iso200,
+            flashEngine: .trueStrobe,
+            syncMode: .frontCurtain,
+            strobeBlendMode: .screen,
+            strobeTrailIntensity: 0.85,
+            pulseMs: 75,
+            torchLevel: 1.0,
+            brightViewfinder: true
+        ),
+        ShootingPreset(
+            name: "Torch 1/10s Front Sync",
+            subtitle: "1/10s · Auto ISO (Cap 200) · Torch 50ms",
             icon: "bolt.fill",
             exposureMode: .shutterPriority,
             shutterSeconds: 0.1,
             iso: 64,
             evCompensation: -0.7,
             maxAutoISO: .iso200,
+            flashEngine: .torchPulse,
             syncMode: .frontCurtain,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.85,
+            pulseMs: 50,
+            torchLevel: 1.0,
+            brightViewfinder: true
+        ),
+        ShootingPreset(
+            name: "Torch Street Rear",
+            subtitle: "1/8s · Auto ISO (Cap 200) · Rear 70ms",
+            icon: "camera.aperture",
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.125,
+            iso: 64,
+            evCompensation: -0.7,
+            maxAutoISO: .iso200,
+            flashEngine: .torchPulse,
+            syncMode: .rearCurtain,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.85,
             pulseMs: 70,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
-            name: "Dark Room Flash Safe",
-            subtitle: "1/4s · Auto ISO (Cap 100, -1.0 EV) · Front 60ms",
-            icon: "camera.aperture",
-            exposureMode: .shutterPriority,
-            shutterSeconds: 0.25,
-            iso: 50,
-            evCompensation: -1.0,
-            maxAutoISO: .iso100,
-            syncMode: .frontCurtain,
-            pulseMs: 60,
-            torchLevel: 1.0,
-            brightViewfinder: true
-        ),
-        ShootingPreset(
-            name: "Light Trail Drama",
-            subtitle: "1.0s · Manual ISO 32 · Rear 90ms",
+            name: "Light Trail Drama (1s)",
+            subtitle: "1.0s · Manual ISO 32 · True Strobe Rear",
             icon: "rays",
             exposureMode: .manual,
             shutterSeconds: 1.0,
             iso: 32,
             evCompensation: 0.0,
             maxAutoISO: .iso200,
+            flashEngine: .trueStrobe,
             syncMode: .rearCurtain,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.90,
             pulseMs: 90,
             torchLevel: 1.0,
             brightViewfinder: true
         ),
         ShootingPreset(
             name: "Pure Long Exposure",
-            subtitle: "1.0s · Auto ISO (Cap 800, 0 EV) · Torch Off",
+            subtitle: "1.0s · Auto ISO (Cap 800) · Flash Off",
             icon: "moon.stars.fill",
             exposureMode: .shutterPriority,
             shutterSeconds: 1.0,
             iso: 50,
             evCompensation: 0.0,
             maxAutoISO: .iso800,
+            flashEngine: .torchPulse,
             syncMode: .off,
-            pulseMs: 60,
-            torchLevel: 1.0,
-            brightViewfinder: false
-        ),
-        ShootingPreset(
-            name: "Auto Casual",
-            subtitle: "Auto Shutter & ISO · Torch Off",
-            icon: "a.circle.fill",
-            exposureMode: .auto,
-            shutterSeconds: 1.0 / 60.0,
-            iso: 100,
-            evCompensation: 0.0,
-            maxAutoISO: .unlimited,
-            syncMode: .off,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.85,
             pulseMs: 60,
             torchLevel: 1.0,
             brightViewfinder: false

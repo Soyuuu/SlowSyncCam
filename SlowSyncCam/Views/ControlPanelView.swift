@@ -51,7 +51,7 @@ struct ControlPanelView: View {
         switch activeTab {
         case .shutter: return "SHUTTER SPEED"
         case .iso: return "ISO & AUTO ISO (S)"
-        case .flash: return "TORCH PULSE SYNC"
+        case .flash: return camera.flashEngine == .trueStrobe ? "TRUE STROBE + TRAIL ⚡" : "TORCH PULSE SYNC"
         case .focus: return "MANUAL FOCUS"
         case .wb: return "WHITE BALANCE"
         }
@@ -340,8 +340,119 @@ struct ControlPanelView: View {
         )
     }
 
-    // MARK: - Flash / Torch Pulse Controls
+    // MARK: - Flash / True Strobe & Torch Pulse Controls
     private var flashControls: some View {
+        VStack(spacing: 9) {
+            // Engine Switch: True Strobe (Real Hardware Flash) vs Torch Pulse (1-Frame LED)
+            HStack(spacing: 6) {
+                ForEach(FlashEngine.allCases) { engine in
+                    let isSelected = camera.flashEngine == engine
+                    Button {
+                        camera.flashEngine = engine
+                        if engine == .trueStrobe && camera.torchSyncMode == .continuous {
+                            camera.torchSyncMode = .frontCurtain
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: engine == .trueStrobe ? "bolt.shield.fill" : "flashlight.on.fill")
+                                .font(.caption2)
+                            Text(engine.rawValue)
+                                .font(.caption2.weight(.bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(isSelected ? (engine == .trueStrobe ? Color.cyan : Color.yellow) : Color.white.opacity(0.12))
+                        .foregroundColor(isSelected ? .black : .white)
+                        .clipShape(Capsule())
+                    }
+                }
+            }
+
+            if camera.flashEngine == .trueStrobe {
+                trueStrobeControls
+            } else {
+                torchPulseControls
+            }
+        }
+    }
+
+    private var trueStrobeControls: some View {
+        VStack(spacing: 9) {
+            // Sync Order: Front (Strobe -> Trail), Rear (Trail -> Strobe), Off
+            HStack(spacing: 6) {
+                ForEach([TorchSyncMode.frontCurtain, .rearCurtain, .off]) { mode in
+                    let isSelected = camera.torchSyncMode == mode
+                    Button {
+                        camera.torchSyncMode = mode
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: mode.iconName)
+                                .font(.caption2)
+                            Text(mode == .frontCurtain ? "Front (Flash→Trail)" : (mode == .rearCurtain ? "Rear (Trail→Flash)" : "Off"))
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                        .foregroundColor(isSelected ? .black : .white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            if camera.torchSyncMode != .off {
+                // Blend Style Picker
+                HStack(spacing: 6) {
+                    Text("Blend")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.75))
+
+                    ForEach(StrobeBlendMode.allCases) { blend in
+                        let isSelected = camera.strobeBlendMode == blend
+                        Button {
+                            camera.strobeBlendMode = blend
+                        } label: {
+                            Text(blend.rawValue)
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(isSelected ? Color.cyan : Color.white.opacity(0.12))
+                                .foregroundColor(isSelected ? .black : .white)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+
+                Text(camera.strobeBlendMode.description)
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(spacing: 2) {
+                    HStack {
+                        Text("Trail Intensity")
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.75))
+                        Spacer()
+                        Text("\(Int((camera.strobeTrailIntensity * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundColor(.cyan)
+                    }
+                    Slider(value: $camera.strobeTrailIntensity, in: 0.25...1.0, step: 0.05)
+                        .tint(.cyan)
+                }
+
+                Text("Pakai Flash Strobe ASLI iPhone (3–4× lebih kuat & <10ms freeze) lalu otomatis digabung dengan Slow Shutter Trail.")
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.6))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var torchPulseControls: some View {
         VStack(spacing: 9) {
             HStack(spacing: 6) {
                 ForEach(TorchSyncMode.allCases) { mode in

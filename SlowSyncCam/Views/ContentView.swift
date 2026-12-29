@@ -81,7 +81,9 @@ struct ContentView: View {
                             Circle()
                                 .fill(Color.red)
                                 .frame(width: 8, height: 8)
-                            Text("EXPOSING · \(camera.torchSyncMode.rawValue.uppercased())")
+                            Text(camera.capturePhaseLabel.isEmpty
+                                 ? "EXPOSING · \(camera.torchSyncMode.rawValue.uppercased())"
+                                 : camera.capturePhaseLabel)
                                 .font(.caption2.monospacedDigit().weight(.bold))
                                 .foregroundColor(.white)
                         }
@@ -337,6 +339,14 @@ struct ContentView: View {
             case .manual: return "\(Int(camera.iso.rounded()))"
             }
         case .flash:
+            if camera.flashEngine == .trueStrobe {
+                switch camera.torchSyncMode {
+                case .off: return "Off"
+                case .frontCurtain: return "⚡Front"
+                case .rearCurtain: return "⚡Rear"
+                case .continuous: return "Hold"
+                }
+            }
             switch camera.torchSyncMode {
             case .off: return "Off"
             case .continuous: return "Hold"
@@ -417,21 +427,28 @@ struct ContentView: View {
             Spacer()
 
             Button {
-                let all = TorchSyncMode.allCases
-                if let idx = all.firstIndex(of: camera.torchSyncMode) {
-                    camera.torchSyncMode = all[(idx + 1) % all.count]
-                    camera.showStatus("Torch Sync: \(camera.torchSyncMode.rawValue)")
+                let modes: [TorchSyncMode] = camera.flashEngine == .trueStrobe
+                    ? [.frontCurtain, .rearCurtain, .off]
+                    : TorchSyncMode.allCases
+                if let idx = modes.firstIndex(of: camera.torchSyncMode) {
+                    camera.torchSyncMode = modes[(idx + 1) % modes.count]
+                } else {
+                    camera.torchSyncMode = .frontCurtain
                 }
+                let engineLabel = camera.flashEngine == .trueStrobe ? "True Strobe" : "Torch"
+                camera.showStatus("\(engineLabel): \(camera.torchSyncMode.rawValue)")
             } label: {
                 VStack(spacing: 3) {
-                    Image(systemName: camera.torchSyncMode.iconName)
+                    Image(systemName: camera.flashEngine == .trueStrobe && camera.torchSyncMode != .off
+                          ? "bolt.shield.fill"
+                          : camera.torchSyncMode.iconName)
                         .font(.system(size: 18, weight: .semibold))
                     Text(camera.torchSyncMode.rawValue)
                         .font(.system(size: 10, weight: .bold))
                 }
-                .foregroundColor(camera.torchSyncMode == .off ? .white.opacity(0.65) : .yellow)
+                .foregroundColor(camera.torchSyncMode == .off ? .white.opacity(0.65) : (camera.flashEngine == .trueStrobe ? .cyan : .yellow))
                 .frame(width: 52, height: 52)
-                .background(camera.torchSyncMode == .off ? Color.white.opacity(0.1) : Color.yellow.opacity(0.16))
+                .background(camera.torchSyncMode == .off ? Color.white.opacity(0.1) : (camera.flashEngine == .trueStrobe ? Color.cyan.opacity(0.16) : Color.yellow.opacity(0.16)))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }

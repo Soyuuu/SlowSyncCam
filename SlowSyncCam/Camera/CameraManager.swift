@@ -11,6 +11,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var permissionError: String?
     @Published var isSessionRunning = false
     @Published var isCapturing = false
+    @Published var capturePhaseLabel = ""
     @Published var captureProgress: Double = 0.0
     @Published var countdownRemaining: Int = 0
     @Published var statusMessage: String?
@@ -96,7 +97,16 @@ final class CameraManager: NSObject, ObservableObject {
         didSet { saveSettings() }
     }
 
-    // Torch Pulse Controls
+    // Flash Engine & Torch / True Strobe Controls
+    @Published var flashEngine: FlashEngine = .trueStrobe {
+        didSet { saveSettings() }
+    }
+    @Published var strobeBlendMode: StrobeBlendMode = .lighten {
+        didSet { saveSettings() }
+    }
+    @Published var strobeTrailIntensity: Double = 0.85 {
+        didSet { saveSettings() }
+    }
     @Published var torchSyncMode: TorchSyncMode = .frontCurtain {
         didSet { saveSettings() }
     }
@@ -182,6 +192,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var torchStopWorkItem: DispatchWorkItem?
     private var torchSafetyWorkItem: DispatchWorkItem?
     private var activeCaptureContext: CaptureContext?
+    private var hybridState: HybridCaptureState?
     private var pendingRawData: Data?
     private var pendingProcessedData: Data?
     private var captureLaunchDate: Date?
@@ -207,6 +218,32 @@ final class CameraManager: NSObject, ObservableObject {
         let restoreModelingLight: Bool
     }
 
+    private enum HybridStage {
+        case strobeFirst
+        case trailSecond
+        case trailFirst
+        case strobeSecond
+    }
+
+    private struct HybridCaptureState {
+        var stage: HybridStage
+        let isRearCurtain: Bool
+        let exposureMode: ExposureControlMode
+        let trailDuration: CMTime
+        let trailSeconds: Double
+        let trailISO: Float
+        let lens: CameraLens
+        let blendMode: StrobeBlendMode
+        let trailIntensity: Double
+        let isHEIF: Bool
+        let hdrEnabled: Bool
+        let deviceOrientation: UIDeviceOrientation
+        let restoreCustomPreviewAfter: Bool
+        let restoreModelingLight: Bool
+        var strobeData: Data?
+        var trailData: Data?
+    }
+
     private var isLoadingSettings = false
     private let defaults = UserDefaults.standard
 
@@ -220,6 +257,9 @@ final class CameraManager: NSObject, ObservableObject {
         static let maxAutoISO = "slowsync.maxAutoISO"
         static let brightViewfinder = "slowsync.brightViewfinder"
         static let flashHDREnabled = "slowsync.flashHDREnabled"
+        static let flashEngine = "slowsync.flashEngine"
+        static let strobeBlendMode = "slowsync.strobeBlendMode"
+        static let strobeTrailIntensity = "slowsync.strobeTrailIntensity"
         static let torchSyncMode = "slowsync.torchSyncMode"
         static let torchPulseMs = "slowsync.torchPulseMs"
         static let torchLevel = "slowsync.torchLevel"
@@ -272,6 +312,16 @@ final class CameraManager: NSObject, ObservableObject {
         }
         if defaults.object(forKey: SettingsKey.flashHDREnabled) != nil {
             flashHDREnabled = defaults.bool(forKey: SettingsKey.flashHDREnabled)
+        }
+        if let raw = defaults.string(forKey: SettingsKey.flashEngine), let engine = FlashEngine(rawValue: raw) {
+            flashEngine = engine
+        }
+        if let raw = defaults.string(forKey: SettingsKey.strobeBlendMode), let blend = StrobeBlendMode(rawValue: raw) {
+            strobeBlendMode = blend
+        }
+        let savedTrailIntensity = defaults.double(forKey: SettingsKey.strobeTrailIntensity)
+        if savedTrailIntensity >= 0.25 && savedTrailIntensity <= 1.0 {
+            strobeTrailIntensity = savedTrailIntensity
         }
         if let raw = defaults.string(forKey: SettingsKey.torchSyncMode), let sync = TorchSyncMode(rawValue: raw) {
             torchSyncMode = sync
@@ -326,6 +376,9 @@ final class CameraManager: NSObject, ObservableObject {
         defaults.set(maxAutoISO.rawValue, forKey: SettingsKey.maxAutoISO)
         defaults.set(brightViewfinder, forKey: SettingsKey.brightViewfinder)
         defaults.set(flashHDREnabled, forKey: SettingsKey.flashHDREnabled)
+        defaults.set(flashEngine.rawValue, forKey: SettingsKey.flashEngine)
+        defaults.set(strobeBlendMode.rawValue, forKey: SettingsKey.strobeBlendMode)
+        defaults.set(strobeTrailIntensity, forKey: SettingsKey.strobeTrailIntensity)
         defaults.set(torchSyncMode.rawValue, forKey: SettingsKey.torchSyncMode)
         defaults.set(torchPulseMs, forKey: SettingsKey.torchPulseMs)
         defaults.set(torchLevel, forKey: SettingsKey.torchLevel)
@@ -826,7 +879,10 @@ final class CameraManager: NSObject, ObservableObject {
         iso = min(max(preset.iso, minISO), maxISO)
         evCompensation = preset.evCompensation
         maxAutoISO = preset.maxAutoISO
+        flashEngine = preset.flashEngine
         torchSyncMode = preset.syncMode
+        strobeBlendMode = preset.strobeBlendMode
+        strobeTrailIntensity = preset.strobeTrailIntensity
         torchPulseMs = preset.pulseMs
         torchLevel = preset.torchLevel
         brightViewfinder = preset.brightViewfinder
@@ -882,8 +938,14 @@ final class CameraManager: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.isCapturing = true
             self.captureProgress = 0.0
+            self.capturePhaseLabel = self.flashEngine == .trueStrobe
+                ? "TRUE STROBE · \(self.torchSyncMode.rawValue.uppercased())"
+                : "EXPOSING · \(self.torchSyncMode.rawValue.uppercased())"
         }
 
+        let engine = flashEngine
+        let blendMode = strobeBlendMode
+        let trailIntensity = strobeTrailIntensity
         let mode = exposureMode
         let requestedShutter = shutterSeconds
         let manualISO = iso
@@ -897,6 +959,7 @@ final class CameraManager: NSObject, ObservableObject {
         let wasModeling = modelingLightOn
         let requestedFormat = photoFormat
         let hdrEnabled = flashHDREnabled
+        let brightVF = brightViewfinder
         let deviceOrientation = UIDevice.current.orientation
 
         sessionQueue.async { [weak self] in
@@ -909,18 +972,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.measuredWillCaptureMs = nil
             self.pendingRawData = nil
             self.pendingProcessedData = nil
-
-            // Resolve format (gracefully fallback to JPEG on 0.5x Ultra-Wide where RAW isn't supported)
-            let rawPixelFormat = requestedFormat.includesRAW ? self.preferredRawPixelFormat() : nil
-            let effectiveFormat: PhotoFormatOption
-            if requestedFormat.includesRAW && rawPixelFormat == nil {
-                effectiveFormat = .jpeg
-                DispatchQueue.main.async {
-                    self.showStatus("Lensa \(lens.rawValue) tidak dukung RAW → disimpan JPEG")
-                }
-            } else {
-                effectiveFormat = requestedFormat
-            }
+            self.hybridState = nil
 
             // 1. Clamp shutter to active lens hardware range
             let minDur = device.activeFormat.minExposureDuration
@@ -929,7 +981,7 @@ final class CameraManager: NSObject, ObservableObject {
             let clampedDur = CMTimeClampToRange(requestedDur, range: CMTimeRange(start: minDur, end: maxDur))
             let clampedShutterSec = max(0.001, CMTimeGetSeconds(clampedDur))
 
-            // 2. Compute capped Auto ISO from clean ambient metering BEFORE LED turns on
+            // 2. Compute capped Auto ISO from clean ambient metering BEFORE flash/LED fires
             let targetISO: Float
             switch mode {
             case .shutterPriority:
@@ -950,12 +1002,59 @@ final class CameraManager: NSObject, ObservableObject {
                 targetISO = device.iso
             }
 
+            // Branch to 2-shot Hybrid True Hardware Strobe + Slow Trail engine when selected
+            let useHybridStrobe = (engine == .trueStrobe)
+                && (syncMode == .frontCurtain || syncMode == .rearCurtain)
+                && self.photoOutput.supportedFlashModes.contains(.on)
+
+            if useHybridStrobe {
+                let isHEIF = (requestedFormat == .heif)
+                if requestedFormat.includesRAW {
+                    DispatchQueue.main.async {
+                        self.showStatus("True Strobe blend disimpan sebagai JPEG")
+                    }
+                }
+                let isRear = (syncMode == .rearCurtain)
+                let state = HybridCaptureState(
+                    stage: isRear ? .trailFirst : .strobeFirst,
+                    isRearCurtain: isRear,
+                    exposureMode: mode,
+                    trailDuration: clampedDur,
+                    trailSeconds: clampedShutterSec,
+                    trailISO: targetISO,
+                    lens: lens,
+                    blendMode: blendMode,
+                    trailIntensity: trailIntensity,
+                    isHEIF: isHEIF,
+                    hdrEnabled: hdrEnabled,
+                    deviceOrientation: deviceOrientation,
+                    restoreCustomPreviewAfter: (mode != .auto && !brightVF),
+                    restoreModelingLight: wasModeling,
+                    strobeData: nil,
+                    trailData: nil
+                )
+                self.startHybridCapture(state: state, device: device)
+                return
+            }
+
+            // Standard 1-shot Torch Pulse / Hold / Off capture flow
+            let rawPixelFormat = requestedFormat.includesRAW ? self.preferredRawPixelFormat() : nil
+            let effectiveFormat: PhotoFormatOption
+            if requestedFormat.includesRAW && rawPixelFormat == nil {
+                effectiveFormat = .jpeg
+                DispatchQueue.main.async {
+                    self.showStatus("Lensa \(lens.rawValue) tidak dukung RAW → disimpan JPEG")
+                }
+            } else {
+                effectiveFormat = requestedFormat
+            }
+
             let effectiveSec = (mode == .auto)
                 ? max(0.001, CMTimeGetSeconds(device.exposureDuration))
                 : clampedShutterSec
 
             let useBracket = (mode != .auto) && self.photoOutput.maxBracketedCapturePhotoCount >= 1
-            let shouldDropBrightVF = (mode != .auto) && self.brightViewfinder
+            let shouldDropBrightVF = (mode != .auto) && brightVF
 
             let context = CaptureContext(
                 exposureMode: mode,
@@ -1007,9 +1106,6 @@ final class CameraManager: NSObject, ObservableObject {
             }
 
             if shouldDropBrightVF {
-                // Immediately turn Bright VF OFF into true .custom mode at targetISO before shooting,
-                // capped at <= 1/10s (100ms) so the ISP exits Bright-VF tone compression like WYSIWYG
-                // without incurring a 1-2 second slow-shutter switch delay!
                 let quickCustomSec = min(clampedShutterSec, 0.1)
                 self.configureExposure(
                     device: device,
@@ -1034,6 +1130,195 @@ final class CameraManager: NSObject, ObservableObject {
                         launchCapture()
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - 2-Shot Hybrid True Hardware Strobe + Slow Shutter Trail
+    private func startHybridCapture(state: HybridCaptureState, device: AVCaptureDevice) {
+        if state.restoreModelingLight {
+            turnOffTorchImmediate()
+        }
+        hybridState = state
+        activeCaptureContext = nil
+
+        if state.stage == .strobeFirst {
+            ensureAutoExposureThenFireStrobe(state: state, device: device)
+        } else {
+            fireHybridTrailShot(state: state)
+        }
+    }
+
+    private func ensureAutoExposureThenFireStrobe(state: HybridCaptureState, device: AVCaptureDevice) {
+        DispatchQueue.main.async {
+            self.capturePhaseLabel = "TRUE STROBE FLASH ⚡"
+        }
+
+        // Apple requires continuousAutoExposure (NOT .custom) so real hardware flash strobe fires!
+        let needsSwitch = device.exposureMode != .continuousAutoExposure
+        if needsSwitch && device.isExposureModeSupported(.continuousAutoExposure) {
+            do {
+                try device.lockForConfiguration()
+                device.exposureMode = .continuousAutoExposure
+                device.unlockForConfiguration()
+            } catch {
+                // Proceed anyway
+            }
+            sessionQueue.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+                self?.fireHybridStrobeShot(state: state)
+            }
+        } else {
+            fireHybridStrobeShot(state: state)
+        }
+    }
+
+    private func fireHybridStrobeShot(state: HybridCaptureState) {
+        turnOffTorchImmediate()
+
+        let settings: AVCapturePhotoSettings
+        if state.isHEIF && photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        } else {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+        }
+
+        if photoOutput.supportedFlashModes.contains(.on) {
+            settings.flashMode = .on
+        }
+        // .speed minimizes transition gap between strobe freeze frame and slow-shutter trail frame
+        settings.photoQualityPrioritization = .speed
+
+        if let connection = photoOutput.connection(with: .video) {
+            applyOrientation(to: connection, deviceOrientation: state.deviceOrientation)
+            if connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = (state.lens == .telephoto) ? .off : .standard
+            }
+        }
+
+        captureLaunchDate = Date()
+        photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    private func fireHybridTrailShot(state: HybridCaptureState) {
+        DispatchQueue.main.async {
+            self.capturePhaseLabel = "SLOW TRAIL (\(ShutterFormatter.format(state.trailSeconds)))..."
+        }
+        turnOffTorchImmediate()
+
+        let settings: AVCapturePhotoSettings
+        if photoOutput.maxBracketedCapturePhotoCount >= 1 {
+            settings = makeManualBracketSettings(
+                format: state.isHEIF ? .heif : .jpeg,
+                rawPixelFormat: nil,
+                duration: state.trailDuration,
+                iso: state.trailISO,
+                lens: state.lens
+            )
+        } else {
+            settings = makeStandardPhotoSettings(
+                format: state.isHEIF ? .heif : .jpeg,
+                rawPixelFormat: nil,
+                manual: true,
+                lens: state.lens
+            )
+        }
+
+        if let connection = photoOutput.connection(with: .video) {
+            applyOrientation(to: connection, deviceOrientation: state.deviceOrientation)
+            if connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = (state.lens == .telephoto) ? .off : .standard
+            }
+        }
+
+        captureLaunchDate = Date()
+        photoOutput.capturePhoto(with: settings, delegate: self)
+        startCaptureProgress(duration: state.trailSeconds + (calibratedPipelineLeadMs / 1000.0))
+    }
+
+    private func finishHybridCapture(_ hybrid: HybridCaptureState) {
+        stopCaptureProgress()
+
+        torchQueue.async { [weak self] in
+            guard let self else { return }
+            if hybrid.restoreModelingLight {
+                self.setTorchOnImmediate(level: self.torchLevel)
+            } else {
+                self.turnOffTorchImmediate()
+            }
+        }
+
+        if hybrid.restoreCustomPreviewAfter {
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.videoDevice else { return }
+                self.configureExposure(
+                    device: device,
+                    manual: true,
+                    shutterSeconds: self.shutterSeconds,
+                    iso: (self.exposureMode == .shutterPriority) ? self.computedAutoISO : self.iso,
+                    completion: nil
+                )
+            }
+        }
+
+        DispatchQueue.main.async {
+            self.capturePhaseLabel = "BLENDING..."
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+
+            let finalData: Data?
+            if let strobeBytes = hybrid.strobeData, let trailBytes = hybrid.trailData {
+                finalData = PhotoPostProcessor.blendStrobeAndTrail(
+                    strobeData: strobeBytes,
+                    trailData: trailBytes,
+                    blendMode: hybrid.blendMode,
+                    trailIntensity: hybrid.trailIntensity,
+                    isHEIF: hybrid.isHEIF,
+                    hdrEnabled: hybrid.hdrEnabled
+                ) ?? strobeBytes
+            } else {
+                finalData = hybrid.strobeData ?? hybrid.trailData
+            }
+
+            if let finalData {
+                if let previewImage = UIImage(data: finalData) {
+                    let shutterText = ShutterFormatter.format(hybrid.trailSeconds)
+                    let isoPrefix = (hybrid.exposureMode == .shutterPriority) ? "A-ISO" : "ISO"
+                    let isoText = "\(isoPrefix) \(Int(hybrid.trailISO.rounded()))"
+                    let syncLabel = hybrid.isRearCurtain ? "Strobe Rear" : "Strobe Front"
+                    let fmtLabel = "\(hybrid.blendMode.rawValue)\(hybrid.hdrEnabled ? " · HDR" : "")"
+
+                    let shot = CapturedShotInfo(
+                        image: previewImage,
+                        shutterText: shutterText,
+                        isoText: isoText,
+                        lensText: hybrid.lens.rawValue,
+                        syncText: syncLabel,
+                        formatText: fmtLabel,
+                        timingText: "2-Shot",
+                        timestamp: Date()
+                    )
+
+                    DispatchQueue.main.async {
+                        self.lastShot = shot
+                        self.sessionShots.insert(shot, at: 0)
+                        if self.sessionShots.count > 50 {
+                            self.sessionShots.removeLast()
+                        }
+                    }
+                }
+
+                self.saveCapturedResources(
+                    rawData: nil,
+                    processedData: finalData,
+                    format: hybrid.isHEIF ? .heif : .jpeg
+                )
+            }
+
+            DispatchQueue.main.async {
+                self.isCapturing = false
+                self.capturePhaseLabel = ""
             }
         }
     }
@@ -1399,6 +1684,18 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             return
         }
 
+        // Route 2-shot Hybrid True Strobe + Slow Trail frames
+        if var hybrid = hybridState {
+            switch hybrid.stage {
+            case .strobeFirst, .strobeSecond:
+                hybrid.strobeData = rawBytes
+            case .trailFirst, .trailSecond:
+                hybrid.trailData = rawBytes
+            }
+            hybridState = hybrid
+            return
+        }
+
         let ctx = activeCaptureContext
 
         if photo.isRawPhoto {
@@ -1465,6 +1762,45 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        // Handle 2-shot Hybrid True Strobe state transitions
+        if var hybrid = hybridState {
+            if let error {
+                hybridState = nil
+                stopCaptureProgress()
+                showStatus("True Strobe error: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    self.isCapturing = false
+                    self.capturePhaseLabel = ""
+                }
+                return
+            }
+
+            switch hybrid.stage {
+            case .strobeFirst:
+                hybrid.stage = .trailSecond
+                hybridState = hybrid
+                sessionQueue.async { [weak self] in
+                    self?.fireHybridTrailShot(state: hybrid)
+                }
+                return
+
+            case .trailFirst:
+                hybrid.stage = .strobeSecond
+                hybridState = hybrid
+                stopCaptureProgress()
+                sessionQueue.async { [weak self] in
+                    guard let self, let device = self.videoDevice else { return }
+                    self.ensureAutoExposureThenFireStrobe(state: hybrid, device: device)
+                }
+                return
+
+            case .trailSecond, .strobeSecond:
+                hybridState = nil
+                finishHybridCapture(hybrid)
+                return
+            }
+        }
+
         let ctx = activeCaptureContext
         let rawData = pendingRawData
         let processedData = pendingProcessedData
