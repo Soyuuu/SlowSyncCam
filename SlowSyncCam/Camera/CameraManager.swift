@@ -1396,8 +1396,8 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// 0ms pre-flash razor-sharp freeze shot: turns LED Torch ON 100% (28ms ramp), snaps 1/125s–1/250s fast bracket,
-    /// then cuts torch off immediately in didCapturePhotoFor before overlapping the slow trail!
+    /// 0ms pre-flash razor-sharp freeze shot: turns LED Torch ON 100% (55ms ramp so brightness is 100% full),
+    /// snaps 1/125s–1/250s fast bracket, then turns LED off in didFinishCaptureFor before Shot 2 Slow Trail.
     private func fireHybridInstantFreezeShot(state: HybridCaptureState) {
         DispatchQueue.main.async {
             self.capturePhaseLabel = "INSTANT FREEZE ⚡"
@@ -1409,9 +1409,9 @@ final class CameraManager: NSObject, ObservableObject {
             self?.turnOffTorchImmediate()
         }
         torchQueue.async { self.torchSafetyWorkItem = safety }
-        torchQueue.asyncAfter(deadline: .now() + 0.55, execute: safety)
+        torchQueue.asyncAfter(deadline: .now() + 1.0, execute: safety)
 
-        sessionQueue.asyncAfter(deadline: .now() + 0.028) { [weak self] in
+        sessionQueue.asyncAfter(deadline: .now() + 0.055) { [weak self] in
             guard let self else { return }
 
             let settings: AVCapturePhotoSettings
@@ -1979,35 +1979,26 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
 
     /// Fires the moment physical exposure ends (150-250ms BEFORE image processing finishes!) —
     /// immediately overlaps Shot 2 in True Strobe Hybrid mode for tighter freeze-to-trail continuity.
+    /// Fires the moment physical exposure ends — overlaps Shot 2 ONLY for True Strobe (1 standard + 1 bracket).
+    /// Instant Freeze uses 2 consecutive manual brackets, so Shot 2 runs in didFinishCaptureFor so iOS never rejects it.
     func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
         var nextToLaunch: (HybridStage, HybridCaptureState)?
-        var cutTorchNow = false
 
         hybridLock.lock()
-        if var hybrid = hybridState {
-            // Immediately cut LED torch the millisecond Instant Freeze's fast shutter closes
-            if hybrid.isInstantTorchFreeze && resolvedSettings.uniqueID == hybrid.strobeUniqueID {
-                cutTorchNow = true
-            }
-            if !hybrid.secondShotLaunched {
-                if hybrid.stage == .strobeFirst && resolvedSettings.uniqueID == hybrid.strobeUniqueID {
-                    hybrid.secondShotLaunched = true
-                    hybrid.stage = .trailSecond
-                    hybridState = hybrid
-                    nextToLaunch = (.trailSecond, hybrid)
-                } else if hybrid.stage == .trailFirst && resolvedSettings.uniqueID == hybrid.trailUniqueID {
-                    hybrid.secondShotLaunched = true
-                    hybrid.stage = .strobeSecond
-                    hybridState = hybrid
-                    nextToLaunch = (.strobeSecond, hybrid)
-                }
+        if var hybrid = hybridState, !hybrid.isInstantTorchFreeze, !hybrid.secondShotLaunched {
+            if hybrid.stage == .strobeFirst && resolvedSettings.uniqueID == hybrid.strobeUniqueID {
+                hybrid.secondShotLaunched = true
+                hybrid.stage = .trailSecond
+                hybridState = hybrid
+                nextToLaunch = (.trailSecond, hybrid)
+            } else if hybrid.stage == .trailFirst && resolvedSettings.uniqueID == hybrid.trailUniqueID {
+                hybrid.secondShotLaunched = true
+                hybrid.stage = .strobeSecond
+                hybridState = hybrid
+                nextToLaunch = (.strobeSecond, hybrid)
             }
         }
         hybridLock.unlock()
-
-        if cutTorchNow {
-            turnOffTorchImmediate()
-        }
 
         if let (nextStage, snapshot) = nextToLaunch {
             if nextStage == .trailSecond {
@@ -2018,11 +2009,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 stopCaptureProgress()
                 sessionQueue.async { [weak self] in
                     guard let self, let device = self.videoDevice else { return }
-                    if snapshot.isInstantTorchFreeze {
-                        self.fireHybridInstantFreezeShot(state: snapshot)
-                    } else {
-                        self.ensureFlashReadyExposureThenFireStrobe(state: snapshot, device: device)
-                    }
+                    self.ensureFlashReadyExposureThenFireStrobe(state: snapshot, device: device)
                 }
             }
         }
@@ -2180,8 +2167,17 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                 }
             } else if let (nextStage, snapshot) = hybridFallbackNext {
                 if nextStage == .trailSecond {
-                    sessionQueue.async { [weak self] in
-                        self?.fireHybridTrailShot(state: snapshot)
+                    // For Instant Freeze, cut LED torch cleanly and wait 25ms so LED is completely dark before Slow Trail opens
+                    if snapshot.isInstantTorchFreeze {
+                        cancelScheduledTorchTasks()
+                        turnOffTorchImmediate()
+                        sessionQueue.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                            self?.fireHybridTrailShot(state: snapshot)
+                        }
+                    } else {
+                        sessionQueue.async { [weak self] in
+                            self?.fireHybridTrailShot(state: snapshot)
+                        }
                     }
                 } else if nextStage == .strobeSecond {
                     stopCaptureProgress()
@@ -2195,6 +2191,10 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
                     }
                 }
             } else if let finished = hybridToFinish {
+                if finished.isInstantTorchFreeze {
+                    cancelScheduledTorchTasks()
+                    turnOffTorchImmediate()
+                }
                 finishHybridCapture(finished)
             }
             return
