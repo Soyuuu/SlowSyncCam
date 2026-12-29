@@ -51,7 +51,7 @@ struct ControlPanelView: View {
         switch activeTab {
         case .shutter: return "SHUTTER SPEED"
         case .iso: return "ISO & AUTO ISO (S)"
-        case .flash: return camera.flashEngine == .trueStrobe ? "TRUE STROBE + TRAIL ⚡" : "TORCH PULSE SYNC"
+        case .flash: return camera.flashEngine.fullLabel
         case .focus: return "MANUAL FOCUS"
         case .wb: return "WHITE BALANCE"
         }
@@ -340,58 +340,82 @@ struct ControlPanelView: View {
         )
     }
 
-    // MARK: - Flash / True Strobe & Torch Pulse Controls
+    // MARK: - Flash / Instant Freeze, True Strobe & Torch Pulse Controls
     private var flashControls: some View {
-        VStack(spacing: 9) {
-            // Engine Switch: True Strobe (Real Hardware Flash) vs Torch Pulse (1-Frame LED)
-            HStack(spacing: 6) {
+        VStack(spacing: 8) {
+            // 3-Way Engine Switch: Instant Freeze (0ms pre-flash) | True Strobe (Hardware) | Torch Pulse (1-Frame RAW)
+            HStack(spacing: 5) {
                 ForEach(FlashEngine.allCases) { engine in
                     let isSelected = camera.flashEngine == engine
                     Button {
                         camera.flashEngine = engine
-                        if engine == .trueStrobe && camera.torchSyncMode == .continuous {
+                        if engine != .torchPulse && camera.torchSyncMode == .continuous {
                             camera.torchSyncMode = .frontCurtain
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: engine == .trueStrobe ? "bolt.shield.fill" : "flashlight.on.fill")
-                                .font(.caption2)
+                        HStack(spacing: 3) {
+                            Image(systemName: engineIcon(engine))
+                                .font(.system(size: 10, weight: .bold))
                             Text(engine.rawValue)
                                 .font(.caption2.weight(.bold))
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
-                        .background(isSelected ? (engine == .trueStrobe ? Color.cyan : Color.yellow) : Color.white.opacity(0.12))
+                        .background(isSelected ? engineColor(engine) : Color.white.opacity(0.12))
                         .foregroundColor(isSelected ? .black : .white)
                         .clipShape(Capsule())
                     }
                 }
             }
 
-            if camera.flashEngine == .trueStrobe {
-                trueStrobeControls
-            } else {
+            switch camera.flashEngine {
+            case .instantFreeze:
+                hybridControls(isInstantFreeze: true)
+            case .trueStrobe:
+                hybridControls(isInstantFreeze: false)
+            case .torchPulse:
                 torchPulseControls
             }
         }
     }
 
-    private var trueStrobeControls: some View {
-        VStack(spacing: 9) {
-            // Sync Order: Front (Strobe -> Trail), Rear (Trail -> Strobe), Off
+    private func engineIcon(_ engine: FlashEngine) -> String {
+        switch engine {
+        case .instantFreeze: return "bolt.circle.fill"
+        case .trueStrobe: return "bolt.shield.fill"
+        case .torchPulse: return "flashlight.on.fill"
+        }
+    }
+
+    private func engineColor(_ engine: FlashEngine) -> Color {
+        switch engine {
+        case .instantFreeze: return .green
+        case .trueStrobe: return .cyan
+        case .torchPulse: return .yellow
+        }
+    }
+
+    private func hybridControls(isInstantFreeze: Bool) -> some View {
+        let accent: Color = isInstantFreeze ? .green : .cyan
+        return VStack(spacing: 8) {
+            // Sync Order: Front, Rear, Off
             HStack(spacing: 6) {
                 ForEach([TorchSyncMode.frontCurtain, .rearCurtain, .off]) { mode in
                     let isSelected = camera.torchSyncMode == mode
                     Button {
                         camera.torchSyncMode = mode
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: mode.iconName)
                                 .font(.caption2)
-                            Text(mode == .frontCurtain ? "Front (Flash→Trail)" : (mode == .rearCurtain ? "Rear (Trail→Flash)" : "Off"))
+                            Text(mode == .frontCurtain
+                                 ? (isInstantFreeze ? "Front (Freeze→Trail)" : "Front (Flash→Trail)")
+                                 : (mode == .rearCurtain
+                                    ? (isInstantFreeze ? "Rear (Trail→Freeze)" : "Rear (Trail→Flash)")
+                                    : "Off"))
                                 .font(.system(size: 10, weight: .bold))
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.8)
+                                .minimumScaleFactor(0.75)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
@@ -403,6 +427,49 @@ struct ControlPanelView: View {
             }
 
             if camera.torchSyncMode != .off {
+                if isInstantFreeze {
+                    // Fast Freeze Shutter (1/125s - 1/250s) + Freeze ISO (400 - 1600)
+                    HStack(spacing: 5) {
+                        Text("Freeze")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.75))
+                        ForEach(FreezeShutterOption.allCases) { opt in
+                            let sel = camera.freezeShutter == opt
+                            Button {
+                                camera.freezeShutter = opt
+                            } label: {
+                                Text(opt.rawValue)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                                    .background(sel ? Color.green : Color.white.opacity(0.12))
+                                    .foregroundColor(sel ? .black : .white)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Text("F-ISO")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.75))
+                        ForEach(FreezeISOOption.allCases) { opt in
+                            let sel = camera.freezeISO == opt
+                            Button {
+                                camera.freezeISO = opt
+                            } label: {
+                                Text(opt.label)
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                                    .background(sel ? Color.green : Color.white.opacity(0.12))
+                                    .foregroundColor(sel ? .black : .white)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+
                 // Blend Style Picker
                 HStack(spacing: 6) {
                     Text("Blend")
@@ -418,17 +485,12 @@ struct ControlPanelView: View {
                                 .font(.system(size: 10, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 5)
-                                .background(isSelected ? Color.cyan : Color.white.opacity(0.12))
+                                .background(isSelected ? accent : Color.white.opacity(0.12))
                                 .foregroundColor(isSelected ? .black : .white)
                                 .clipShape(Capsule())
                         }
                     }
                 }
-
-                Text(camera.strobeBlendMode.description)
-                    .font(.caption2)
-                    .foregroundColor(.white.opacity(0.7))
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(spacing: 2) {
                     HStack {
@@ -438,13 +500,15 @@ struct ControlPanelView: View {
                         Spacer()
                         Text("\(Int((camera.strobeTrailIntensity * 100).rounded()))%")
                             .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundColor(.cyan)
+                            .foregroundColor(accent)
                     }
                     Slider(value: $camera.strobeTrailIntensity, in: 0.25...1.0, step: 0.05)
-                        .tint(.cyan)
+                        .tint(accent)
                 }
 
-                Text("Pakai Flash Strobe ASLI iPhone (3–4× lebih kuat & <10ms freeze) lalu otomatis digabung dengan Slow Shutter Trail.")
+                Text(isInstantFreeze
+                     ? "0ms pre-flash! Jepret instan pakai Torch 100% di \(camera.freezeShutter.rawValue) (ISO \(camera.freezeISO.label)) lalu overlap Slow Trail."
+                     : "Flash Strobe ASLI iPhone (terang & bersih maksimal) + Slow Trail. Pakai MF/AE Lock untuk jeda minimal.")
                     .font(.system(size: 10))
                     .foregroundColor(.white.opacity(0.6))
                     .frame(maxWidth: .infinity, alignment: .leading)

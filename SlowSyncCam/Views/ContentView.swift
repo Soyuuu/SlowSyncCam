@@ -358,19 +358,28 @@ struct ContentView: View {
             case .manual: return "\(Int(camera.iso.rounded()))"
             }
         case .flash:
-            if camera.flashEngine == .trueStrobe {
+            switch camera.flashEngine {
+            case .instantFreeze:
+                switch camera.torchSyncMode {
+                case .off: return "Off"
+                case .frontCurtain: return "⚡Inst·F"
+                case .rearCurtain: return "⚡Inst·R"
+                case .continuous: return "Hold"
+                }
+            case .trueStrobe:
                 switch camera.torchSyncMode {
                 case .off: return "Off"
                 case .frontCurtain: return "⚡Front"
                 case .rearCurtain: return "⚡Rear"
                 case .continuous: return "Hold"
                 }
-            }
-            switch camera.torchSyncMode {
-            case .off: return "Off"
-            case .continuous: return "Hold"
-            case .frontCurtain: return "F·\(Int(camera.torchPulseMs))"
-            case .rearCurtain: return "R·\(Int(camera.torchPulseMs))"
+            case .torchPulse:
+                switch camera.torchSyncMode {
+                case .off: return "Off"
+                case .continuous: return "Hold"
+                case .frontCurtain: return "F·\(Int(camera.torchPulseMs))"
+                case .rearCurtain: return "R·\(Int(camera.torchPulseMs))"
+                }
             }
         case .focus:
             if !camera.supportsManualFocus { return "Fix" }
@@ -446,7 +455,7 @@ struct ContentView: View {
             Spacer()
 
             Button {
-                let modes: [TorchSyncMode] = camera.flashEngine == .trueStrobe
+                let modes: [TorchSyncMode] = camera.flashEngine != .torchPulse
                     ? [.frontCurtain, .rearCurtain, .off]
                     : TorchSyncMode.allCases
                 if let idx = modes.firstIndex(of: camera.torchSyncMode) {
@@ -454,20 +463,32 @@ struct ContentView: View {
                 } else {
                     camera.torchSyncMode = .frontCurtain
                 }
-                let engineLabel = camera.flashEngine == .trueStrobe ? "True Strobe" : "Torch"
-                camera.showStatus("\(engineLabel): \(camera.torchSyncMode.rawValue)")
+                camera.showStatus("\(camera.flashEngine.rawValue): \(camera.torchSyncMode.rawValue)")
             } label: {
+                let activeColor: Color = {
+                    switch camera.flashEngine {
+                    case .instantFreeze: return .green
+                    case .trueStrobe: return .cyan
+                    case .torchPulse: return .yellow
+                    }
+                }()
+                let activeIcon: String = {
+                    guard camera.torchSyncMode != .off else { return camera.torchSyncMode.iconName }
+                    switch camera.flashEngine {
+                    case .instantFreeze: return "bolt.circle.fill"
+                    case .trueStrobe: return "bolt.shield.fill"
+                    case .torchPulse: return camera.torchSyncMode.iconName
+                    }
+                }()
                 VStack(spacing: 3) {
-                    Image(systemName: camera.flashEngine == .trueStrobe && camera.torchSyncMode != .off
-                          ? "bolt.shield.fill"
-                          : camera.torchSyncMode.iconName)
+                    Image(systemName: activeIcon)
                         .font(.system(size: 18, weight: .semibold))
                     Text(camera.torchSyncMode.rawValue)
                         .font(.system(size: 10, weight: .bold))
                 }
-                .foregroundColor(camera.torchSyncMode == .off ? .white.opacity(0.65) : (camera.flashEngine == .trueStrobe ? .cyan : .yellow))
+                .foregroundColor(camera.torchSyncMode == .off ? .white.opacity(0.65) : activeColor)
                 .frame(width: 52, height: 52)
-                .background(camera.torchSyncMode == .off ? Color.white.opacity(0.1) : (camera.flashEngine == .trueStrobe ? Color.cyan.opacity(0.16) : Color.yellow.opacity(0.16)))
+                .background(camera.torchSyncMode == .off ? Color.white.opacity(0.1) : activeColor.opacity(0.16))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }

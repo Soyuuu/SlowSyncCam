@@ -37,17 +37,47 @@ enum AutoISOCapOption: Int, CaseIterable, Identifiable {
 }
 
 enum FlashEngine: String, CaseIterable, Identifiable {
-    case torchPulse = "Torch Pulse"
-    case trueStrobe = "True Strobe"
+    case instantFreeze = "Instant"
+    case trueStrobe = "Strobe"
+    case torchPulse = "Torch"
 
     var id: String { rawValue }
 
-    var shortLabel: String {
+    var fullLabel: String {
         switch self {
-        case .torchPulse: return "Torch"
-        case .trueStrobe: return "Strobe"
+        case .instantFreeze: return "INSTANT FREEZE ⚡ (0ms Pre-Flash)"
+        case .trueStrobe: return "TRUE STROBE + TRAIL"
+        case .torchPulse: return "TORCH PULSE SYNC (1-Frame)"
         }
     }
+}
+
+enum FreezeShutterOption: String, CaseIterable, Identifiable {
+    case s125 = "1/125s"
+    case s160 = "1/160s"
+    case s250 = "1/250s"
+
+    var id: String { rawValue }
+
+    var seconds: Double {
+        switch self {
+        case .s125: return 1.0 / 125.0
+        case .s160: return 1.0 / 160.0
+        case .s250: return 1.0 / 250.0
+        }
+    }
+}
+
+enum FreezeISOOption: Int, CaseIterable, Identifiable {
+    case iso400 = 400
+    case iso800 = 800
+    case iso1200 = 1200
+    case iso1600 = 1600
+
+    var id: Int { rawValue }
+
+    var label: String { "\(rawValue)" }
+    var floatValue: Float { Float(rawValue) }
 }
 
 enum StrobeBlendMode: String, CaseIterable, Identifiable {
@@ -187,6 +217,23 @@ struct ShootingPreset: Identifiable {
     let brightViewfinder: Bool
 
     static let builtIn: [ShootingPreset] = [
+        ShootingPreset(
+            name: "Instant Freeze Front (0 Pre-Flash)",
+            subtitle: "1/160s Torch Freeze → 1/4s Trail · Lighten",
+            icon: "bolt.circle.fill",
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.25,
+            iso: 64,
+            evCompensation: -0.7,
+            maxAutoISO: .iso200,
+            flashEngine: .instantFreeze,
+            syncMode: .frontCurtain,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.85,
+            pulseMs: 75,
+            torchLevel: 1.0,
+            brightViewfinder: true
+        ),
         ShootingPreset(
             name: "True Strobe Rear Sync",
             subtitle: "1/4s Trail → Hardware Flash Strobe · Lighten",

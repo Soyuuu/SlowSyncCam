@@ -1,10 +1,12 @@
-# SlowSync Cam (iOS) — v2.1.0
+# SlowSync Cam (iOS) — v2.2.0
 
-A lightweight SwiftUI & `AVFoundation` manual camera app for **slow shutter + flash sync** (*True Hardware Strobe Hybrid* & *Torch Pulse*), optimized for iPhone 11 Pro (iOS 17+).
+A lightweight SwiftUI & `AVFoundation` manual camera app for **slow shutter + flash sync** (*Instant Freeze*, *True Hardware Strobe Hybrid*, & *Torch Pulse*), optimized for iPhone 11 Pro (iOS 17+).
 
 ## Key Features
-- **True Strobe Hybrid Engine (v2.0–2.1):** Uses the iPhone's **real full-power hardware flash strobe** (`flashMode = .on`, <10 ms burst for razor-sharp subject freeze) overlapped with a manual **slow shutter trail** (`Front` or `Rear` sync) via `didCapturePhotoFor`, with `Lighten`, `Screen`, and `Balanced` blend styles, `Trail Intensity` slider, instant AF/AE/AWB shutter lock, pre-warmed buffers, and a 1-tap **AE/AF Lock** button.
-- **Torch Pulse Sync:** Single-frame `Front`, `Rear`, `Hold`, and `Off` LED pulse modes (supports RAW) with calibrated pre-shutter timing, `Pulse Duration` (20–300 ms), `LED Power` (10–100%), `Sync Fine-Tune` (-200 to +300 ms), test pulse, and modeling light.
+- **3 Flash Sync Engines (v2.2):**
+  - **Instant Freeze (0 ms Pre-Flash):** Uses LED Torch 100% with an ultra-fast manual freeze shot (`1/125s` · `1/160s` · `1/250s`, ISO `400–1600`) immediately overlapped with a manual **slow shutter trail** (`Front` or `Rear`) for instant shutter response + sharp subject freeze.
+  - **True Strobe Hybrid:** Uses the iPhone's **real full-power hardware flash strobe** (`flashMode = .on`, <10 ms burst) with iOS 17 `isResponsiveCaptureEnabled` + `isFastCapturePrioritizationEnabled` + pre-warmed flash pipeline, overlapped with a manual slow shutter trail (`Lighten`, `Screen`, `Balanced` + `Trail Intensity`).
+  - **Torch Pulse (1-Frame):** Single-frame `Front`, `Rear`, `Hold`, and `Off` LED pulse modes (supports 12-bit RAW) with calibrated pre-shutter timing, `Pulse Duration` (20–300 ms), `LED Power` (10–100%), `Sync Fine-Tune` (-200 to +300 ms), test pulse, and modeling light.
 - **Multi-Lens:** Switch between `0.5×` (13mm), `1×` (26mm), and `2×` (52mm) with pinch-to-zoom.
 - **A / S / M Exposure Modes:** Full `Auto`, `Shutter Priority (Auto ISO)` with **EV Bias** (-2.0 to +2.0) and **Max Auto ISO Cap** (`100–800 / Max`) to prevent blown-out flash shots in dark rooms, and full `Manual`.
 - **Fast Manual Shutter:** Instant 1-shot bracketed capture (`AVCapturePhotoBracketSettings`) with quick presets including `1/10s`, `1/8s`, `1/4s`, `1/2s`, and `1s`.
