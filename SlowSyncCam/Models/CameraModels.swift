@@ -37,6 +37,7 @@ enum AutoISOCapOption: Int, CaseIterable, Identifiable {
 }
 
 enum FlashEngine: String, CaseIterable, Identifiable {
+    case liveTrail = "Live Trail"
     case instantFreeze = "Instant"
     case trueStrobe = "Strobe"
     case torchPulse = "Torch"
@@ -45,9 +46,30 @@ enum FlashEngine: String, CaseIterable, Identifiable {
 
     var fullLabel: String {
         switch self {
+        case .liveTrail: return "LIVE TRAIL ⚡ (0ms Lag · Live Preview)"
         case .instantFreeze: return "INSTANT FREEZE ⚡ (0ms Pre-Flash)"
         case .trueStrobe: return "TRUE STROBE + TRAIL"
         case .torchPulse: return "TORCH PULSE SYNC (1-Frame)"
+        }
+    }
+}
+
+enum LiveTrailDurationOption: Double, CaseIterable, Identifiable {
+    case d025 = 0.25
+    case d050 = 0.5
+    case d100 = 1.0
+    case d200 = 2.0
+    case d400 = 4.0
+
+    var id: Double { rawValue }
+
+    var label: String {
+        switch self {
+        case .d025: return "0.25s"
+        case .d050: return "0.5s"
+        case .d100: return "1.0s"
+        case .d200: return "2.0s"
+        case .d400: return "4.0s"
         }
     }
 }
@@ -217,6 +239,23 @@ struct ShootingPreset: Identifiable {
     let brightViewfinder: Bool
 
     static let builtIn: [ShootingPreset] = [
+        ShootingPreset(
+            name: "Live Trail Spin (1.0s · 0ms Gap)",
+            subtitle: "Front Freeze → 1.0s Live Swirl · Lighten",
+            icon: "hurricane",
+            exposureMode: .shutterPriority,
+            shutterSeconds: 0.25,
+            iso: 64,
+            evCompensation: -0.7,
+            maxAutoISO: .iso200,
+            flashEngine: .liveTrail,
+            syncMode: .frontCurtain,
+            strobeBlendMode: .lighten,
+            strobeTrailIntensity: 0.85,
+            pulseMs: 75,
+            torchLevel: 1.0,
+            brightViewfinder: true
+        ),
         ShootingPreset(
             name: "Instant Freeze Front (0 Pre-Flash)",
             subtitle: "1/160s Torch Freeze → 1/4s Trail · Lighten",

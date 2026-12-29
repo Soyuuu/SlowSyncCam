@@ -166,4 +166,150 @@ enum PhotoPostProcessor {
 
         return mutableData as Data
     }
+
+    /// Flattens a CVPixelBuffer into a CGImage on the GPU for constant-memory real-time Live Trail accumulation.
+    static func makeCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
+        let ci = CIImage(cvPixelBuffer: pixelBuffer)
+        return ciContext.createCGImage(ci, from: ci.extent)
+    }
+
+    /// Blends an incoming live video frame onto an accumulated CGImage using GPU CoreImage,
+    /// flattening back to a CGImage each step so RAM stays flat even across 120+ frames.
+    static func accumulateLiveFrame(
+        accumulated: CGImage?,
+        incoming: CVPixelBuffer,
+        blendMode: StrobeBlendMode,
+        trailIntensity: Double,
+        frameCount: Int
+    ) -> CGImage? {
+        let incomingCI = CIImage(cvPixelBuffer: incoming)
+        guard let baseCG = accumulated else {
+            return ciContext.createCGImage(incomingCI, from: incomingCI.extent)
+        }
+
+        let baseCI = CIImage(cgImage: baseCG)
+        let extent = baseCI.extent
+        var frameCI = incomingCI
+        if frameCI.extent.size != extent.size && frameCI.extent.width > 0 && frameCI.extent.height > 0 {
+            let sx = extent.width / frameCI.extent.width
+            let sy = extent.height / frameCI.extent.height
+            frameCI = frameCI.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        }
+
+        let intensity = CGFloat(max(0.2, min(1.0, trailIntensity)))
+        var resultCI = baseCI
+
+        switch blendMode {
+        case .lighten:
+            let scaled = scaleRGB(frameCI, factor: intensity)
+            if let f = CIFilter(name: "CILightenBlendMode") {
+                f.setValue(scaled, forKey: kCIInputImageKey)
+                f.setValue(baseCI, forKey: kCIInputBackgroundImageKey)
+                if let out = f.outputImage { resultCI = out }
+            }
+
+        case .screen:
+            // Controlled per-frame gain so multi-frame screen trails glow cinematically without blowing white
+            let perFrameGain = min(0.28, intensity * 0.24)
+            let scaled = scaleRGB(frameCI, factor: perFrameGain)
+            if let f = CIFilter(name: "CIScreenBlendMode") {
+                f.setValue(scaled, forKey: kCIInputImageKey)
+                f.setValue(baseCI, forKey: kCIInputBackgroundImageKey)
+                if let out = f.outputImage { resultCI = out }
+            }
+
+        case .balanced:
+            // Smooth running average for motion blur + lighten highlights for crisp light streaks
+            let weight = min(0.25, max(0.06, intensity / CGFloat(max(2, frameCount))))
+            let soft = scaleAlpha(frameCI, alpha: weight)
+            if let over = CIFilter(name: "CISourceOverCompositing") {
+                over.setValue(soft, forKey: kCIInputImageKey)
+                over.setValue(baseCI, forKey: kCIInputBackgroundImageKey)
+                if let avg = over.outputImage {
+                    let bright = scaleRGB(frameCI, factor: intensity * 0.92)
+                    if let lighten = CIFilter(name: "CILightenBlendMode") {
+                        lighten.setValue(bright, forKey: kCIInputImageKey)
+                        lighten.setValue(avg, forKey: kCIInputBackgroundImageKey)
+                        if let out = lighten.outputImage { resultCI = out }
+                    } else {
+                        resultCI = avg
+                    }
+                }
+            }
+        }
+
+        return ciContext.createCGImage(resultCI, from: extent)
+    }
+
+    /// Finalizes a Live Trail composite (optionally layering a Front/Rear Freeze frame on top + soft HDR) into HEIF/JPEG.
+    static func finalizeLiveTrail(
+        trailCG: CGImage?,
+        freezeCG: CGImage?,
+        blendMode: StrobeBlendMode,
+        trailIntensity: Double,
+        isHEIF: Bool,
+        hdrEnabled: Bool
+    ) -> Data? {
+        let finalCI: CIImage
+        let extent: CGRect
+
+        if let freezeCG, let trailCG {
+            let freezeCI = CIImage(cgImage: freezeCG)
+            var trailCI = CIImage(cgImage: trailCG)
+            extent = freezeCI.extent
+            if trailCI.extent.size != extent.size && trailCI.extent.width > 0 && trailCI.extent.height > 0 {
+                let sx = extent.width / trailCI.extent.width
+                let sy = extent.height / trailCI.extent.height
+                trailCI = trailCI.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            }
+
+            let intensity = CGFloat(max(0.2, min(1.0, trailIntensity)))
+            var combined = freezeCI
+
+            switch blendMode {
+            case .lighten:
+                let scaledTrail = scaleRGB(trailCI, factor: intensity)
+                if let f = CIFilter(name: "CILightenBlendMode") {
+                    f.setValue(scaledTrail, forKey: kCIInputImageKey)
+                    f.setValue(freezeCI, forKey: kCIInputBackgroundImageKey)
+                    if let out = f.outputImage { combined = out }
+                }
+            case .screen:
+                let scaledTrail = scaleRGB(trailCI, factor: intensity * 0.80)
+                if let f = CIFilter(name: "CIScreenBlendMode") {
+                    f.setValue(scaledTrail, forKey: kCIInputImageKey)
+                    f.setValue(freezeCI, forKey: kCIInputBackgroundImageKey)
+                    if let out = f.outputImage { combined = out }
+                }
+            case .balanced:
+                let softTrail = scaleAlpha(trailCI, alpha: intensity * 0.42)
+                if let over = CIFilter(name: "CISourceOverCompositing") {
+                    over.setValue(softTrail, forKey: kCIInputImageKey)
+                    over.setValue(freezeCI, forKey: kCIInputBackgroundImageKey)
+                    if let baseWithBlur = over.outputImage {
+                        let bright = scaleRGB(trailCI, factor: intensity * 0.90)
+                        if let lighten = CIFilter(name: "CILightenBlendMode") {
+                            lighten.setValue(bright, forKey: kCIInputImageKey)
+                            lighten.setValue(baseWithBlur, forKey: kCIInputBackgroundImageKey)
+                            if let out = lighten.outputImage { combined = out }
+                        } else {
+                            combined = baseWithBlur
+                        }
+                    }
+                }
+            }
+            finalCI = hdrEnabled ? applySoftHDR(to: combined) : combined
+        } else if let solo = trailCG ?? freezeCG {
+            let soloCI = CIImage(cgImage: solo)
+            extent = soloCI.extent
+            finalCI = hdrEnabled ? applySoftHDR(to: soloCI) : soloCI
+        } else {
+            return nil
+        }
+
+        let props: [CFString: Any] = [
+            kCGImagePropertyOrientation: 1
+        ]
+        return encode(finalCI, extent: extent, properties: props, isHEIF: isHEIF)
+    }
 }

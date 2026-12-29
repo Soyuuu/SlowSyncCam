@@ -13,6 +13,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var isCapturing = false
     @Published var capturePhaseLabel = ""
     @Published var captureProgress: Double = 0.0
+    @Published var liveTrailPreviewImage: UIImage?
     @Published var countdownRemaining: Int = 0
     @Published var statusMessage: String?
 
@@ -97,8 +98,11 @@ final class CameraManager: NSObject, ObservableObject {
         didSet { saveSettings() }
     }
 
-    // Flash Engine & Torch / True Strobe / Instant Freeze Controls
-    @Published var flashEngine: FlashEngine = .instantFreeze {
+    // Flash Engine & Live Trail / Instant Freeze / True Strobe / Torch Controls
+    @Published var flashEngine: FlashEngine = .liveTrail {
+        didSet { saveSettings() }
+    }
+    @Published var liveTrailDuration: LiveTrailDurationOption = .d100 {
         didSet { saveSettings() }
     }
     @Published var freezeShutter: FreezeShutterOption = .s160 {
@@ -132,6 +136,9 @@ final class CameraManager: NSObject, ObservableObject {
     // Focus Controls
     private var suppressFocusApply = false
     @Published var isAEAFManualLocked = false
+    @Published var autoLockOnShutter = true {
+        didSet { saveSettings() }
+    }
     @Published var isManualFocus = false {
         didSet {
             guard !isLoadingSettings else { return }
@@ -189,7 +196,9 @@ final class CameraManager: NSObject, ObservableObject {
     // MARK: - Private Properties
     private let sessionQueue = DispatchQueue(label: "com.slowsynccam.session", qos: .userInitiated)
     private let torchQueue = DispatchQueue(label: "com.slowsynccam.torch", qos: .userInteractive)
+    private let videoOutputQueue = DispatchQueue(label: "com.slowsynccam.videooutput", qos: .userInteractive)
     private let photoOutput = AVCapturePhotoOutput()
+    private let videoDataOutput = AVCaptureVideoDataOutput()
     private var videoInput: AVCaptureDeviceInput?
     private var videoDevice: AVCaptureDevice?
     private var telemetryTimer: Timer?
@@ -201,6 +210,9 @@ final class CameraManager: NSObject, ObservableObject {
     private var activeCaptureContext: CaptureContext?
     private let hybridLock = NSLock()
     private var hybridState: HybridCaptureState?
+    private let liveTrailLock = NSLock()
+    private var liveTrailSession: LiveTrailSession?
+    private var liveTrailSafetyWorkItem: DispatchWorkItem?
     private var pendingRawData: Data?
     private var pendingProcessedData: Data?
     private var captureLaunchDate: Date?
@@ -264,6 +276,40 @@ final class CameraManager: NSObject, ObservableObject {
         var trailData: Data?
     }
 
+    private enum LiveTrailPhase {
+        case waitingFrontFreeze
+        case accumulatingTrail
+        case waitingRearFreeze
+        case finishing
+    }
+
+    private struct LiveTrailSession {
+        var phase: LiveTrailPhase
+        let syncMode: TorchSyncMode
+        let durationSeconds: Double
+        let durationLabel: String
+        let freezeDuration: CMTime
+        let freezeISO: Float
+        let trailShutterSeconds: Double
+        let trailISO: Float
+        let exposureMode: ExposureControlMode
+        let lens: CameraLens
+        let blendMode: StrobeBlendMode
+        let trailIntensity: Double
+        let isHEIF: Bool
+        let hdrEnabled: Bool
+        let restoreAutoExposureAfter: Bool
+        let restoreCustomPreviewAfter: Bool
+        let restoreAutoFocusAfter: Bool
+        let restoreAutoWBAfter: Bool
+        let restoreModelingLight: Bool
+        var freezeReadyTime: Date
+        var trailStartDate: Date
+        var frameCount: Int
+        var freezeCG: CGImage?
+        var accumulatedCG: CGImage?
+    }
+
     private var isLoadingSettings = false
     private let defaults = UserDefaults.standard
 
@@ -278,8 +324,10 @@ final class CameraManager: NSObject, ObservableObject {
         static let brightViewfinder = "slowsync.brightViewfinder"
         static let flashHDREnabled = "slowsync.flashHDREnabled"
         static let flashEngine = "slowsync.flashEngine"
+        static let liveTrailDuration = "slowsync.liveTrailDuration"
         static let freezeShutter = "slowsync.freezeShutter"
         static let freezeISO = "slowsync.freezeISO"
+        static let autoLockOnShutter = "slowsync.autoLockOnShutter"
         static let strobeBlendMode = "slowsync.strobeBlendMode"
         static let strobeTrailIntensity = "slowsync.strobeTrailIntensity"
         static let torchSyncMode = "slowsync.torchSyncMode"
@@ -338,12 +386,19 @@ final class CameraManager: NSObject, ObservableObject {
         if let raw = defaults.string(forKey: SettingsKey.flashEngine), let engine = FlashEngine(rawValue: raw) {
             flashEngine = engine
         }
+        if defaults.object(forKey: SettingsKey.liveTrailDuration) != nil,
+           let dur = LiveTrailDurationOption(rawValue: defaults.double(forKey: SettingsKey.liveTrailDuration)) {
+            liveTrailDuration = dur
+        }
         if let raw = defaults.string(forKey: SettingsKey.freezeShutter), let fs = FreezeShutterOption(rawValue: raw) {
             freezeShutter = fs
         }
         if defaults.object(forKey: SettingsKey.freezeISO) != nil,
            let fi = FreezeISOOption(rawValue: defaults.integer(forKey: SettingsKey.freezeISO)) {
             freezeISO = fi
+        }
+        if defaults.object(forKey: SettingsKey.autoLockOnShutter) != nil {
+            autoLockOnShutter = defaults.bool(forKey: SettingsKey.autoLockOnShutter)
         }
         if let raw = defaults.string(forKey: SettingsKey.strobeBlendMode), let blend = StrobeBlendMode(rawValue: raw) {
             strobeBlendMode = blend
@@ -406,8 +461,10 @@ final class CameraManager: NSObject, ObservableObject {
         defaults.set(brightViewfinder, forKey: SettingsKey.brightViewfinder)
         defaults.set(flashHDREnabled, forKey: SettingsKey.flashHDREnabled)
         defaults.set(flashEngine.rawValue, forKey: SettingsKey.flashEngine)
+        defaults.set(liveTrailDuration.rawValue, forKey: SettingsKey.liveTrailDuration)
         defaults.set(freezeShutter.rawValue, forKey: SettingsKey.freezeShutter)
         defaults.set(freezeISO.rawValue, forKey: SettingsKey.freezeISO)
+        defaults.set(autoLockOnShutter, forKey: SettingsKey.autoLockOnShutter)
         defaults.set(strobeBlendMode.rawValue, forKey: SettingsKey.strobeBlendMode)
         defaults.set(strobeTrailIntensity, forKey: SettingsKey.strobeTrailIntensity)
         defaults.set(torchSyncMode.rawValue, forKey: SettingsKey.torchSyncMode)
@@ -523,6 +580,10 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.cancelScheduledTorchTasks()
+            self.liveTrailSafetyWorkItem?.cancel()
+            self.liveTrailLock.lock()
+            self.liveTrailSession = nil
+            self.liveTrailLock.unlock()
             self.turnOffTorchImmediate()
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -573,6 +634,24 @@ final class CameraManager: NSObject, ObservableObject {
         }
         if photoOutput.isFastCapturePrioritizationSupported {
             photoOutput.isFastCapturePrioritizationEnabled = true
+        }
+
+        if !session.outputs.contains(videoDataOutput) {
+            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            videoDataOutput.alwaysDiscardsLateVideoFrames = true
+            videoDataOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
+            if session.canAddOutput(videoDataOutput) {
+                session.addOutput(videoDataOutput)
+            }
+        }
+
+        if let videoConn = videoDataOutput.connection(with: .video) {
+            if videoConn.isVideoRotationAngleSupported(90) {
+                videoConn.videoRotationAngle = 90
+            }
+            if videoConn.isVideoStabilizationSupported {
+                videoConn.preferredVideoStabilizationMode = (lens == .telephoto) ? .off : .standard
+            }
         }
 
         if let connection = photoOutput.connection(with: .video), connection.isVideoStabilizationSupported {
@@ -1059,6 +1138,8 @@ final class CameraManager: NSObject, ObservableObject {
             self.isCapturing = true
             self.captureProgress = 0.0
             switch self.flashEngine {
+            case .liveTrail:
+                self.capturePhaseLabel = "LIVE TRAIL ⚡"
             case .instantFreeze:
                 self.capturePhaseLabel = "INSTANT FREEZE ⚡"
             case .trueStrobe:
@@ -1069,6 +1150,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         let engine = flashEngine
+        let selectedLiveDuration = liveTrailDuration
         let selectedFreezeShutter = freezeShutter
         let selectedFreezeISO = freezeISO
         let blendMode = strobeBlendMode
@@ -1131,7 +1213,58 @@ final class CameraManager: NSObject, ObservableObject {
                 targetISO = device.iso
             }
 
-            // 3. Determine if we're using a 2-shot Hybrid engine (Instant Freeze OR True Strobe)
+            // 3. Branch to Live Trail (0ms lag AVCaptureVideoDataOutput GPU accumulation)
+            if engine == .liveTrail {
+                let manualLocked = self.isAEAFManualLocked
+                let lockResult = self.lockControlsForFastShutter(
+                    device: device,
+                    lockExposure: false,
+                    skipIfManualLocked: manualLocked
+                )
+
+                let reqFreezeDur = CMTimeMakeWithSeconds(selectedFreezeShutter.seconds, preferredTimescale: 1_000_000)
+                let clampedFreezeDur = CMTimeClampToRange(reqFreezeDur, range: CMTimeRange(start: minDur, end: maxDur))
+                let clampedFreezeISO = max(device.activeFormat.minISO, min(selectedFreezeISO.floatValue, device.activeFormat.maxISO))
+                let isHEIF = (requestedFormat == .heif)
+
+                let effectiveSync: TorchSyncMode = (syncMode == .continuous) ? .frontCurtain : syncMode
+                let initialPhase: LiveTrailPhase = (effectiveSync == .frontCurtain) ? .waitingFrontFreeze : .accumulatingTrail
+
+                if let videoConn = self.videoDataOutput.connection(with: .video) {
+                    self.applyOrientation(to: videoConn, deviceOrientation: deviceOrientation)
+                }
+
+                let sessionState = LiveTrailSession(
+                    phase: initialPhase,
+                    syncMode: effectiveSync,
+                    durationSeconds: selectedLiveDuration.rawValue,
+                    durationLabel: selectedLiveDuration.label,
+                    freezeDuration: clampedFreezeDur,
+                    freezeISO: clampedFreezeISO,
+                    trailShutterSeconds: clampedShutterSec,
+                    trailISO: targetISO,
+                    exposureMode: mode,
+                    lens: lens,
+                    blendMode: blendMode,
+                    trailIntensity: trailIntensity,
+                    isHEIF: isHEIF,
+                    hdrEnabled: hdrEnabled,
+                    restoreAutoExposureAfter: (mode == .auto || brightVF) && !manualLocked,
+                    restoreCustomPreviewAfter: (mode != .auto && !brightVF && !manualLocked),
+                    restoreAutoFocusAfter: lockResult.lockedAF,
+                    restoreAutoWBAfter: lockResult.lockedAWB,
+                    restoreModelingLight: wasModeling,
+                    freezeReadyTime: Date().addingTimeInterval(0.055),
+                    trailStartDate: Date(),
+                    frameCount: 0,
+                    freezeCG: nil,
+                    accumulatedCG: nil
+                )
+                self.startLiveTrailCapture(sessionState, device: device)
+                return
+            }
+
+            // 4. Determine if we're using a 2-shot Hybrid engine (Instant Freeze OR True Strobe)
             let useInstantFreeze = (engine == .instantFreeze)
                 && (syncMode == .frontCurtain || syncMode == .rearCurtain)
                 && device.hasTorch
@@ -1291,13 +1424,13 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    /// Locks AF, AWB, and (optionally) AE instantaneously on shutter press to eliminate AF/AWB hunting delay.
+    /// Locks AF, AWB, and (optionally) AE instantaneously on shutter press when autoLockOnShutter is enabled.
     private func lockControlsForFastShutter(
         device: AVCaptureDevice,
         lockExposure: Bool,
         skipIfManualLocked: Bool
     ) -> (lockedAF: Bool, lockedAE: Bool, lockedAWB: Bool) {
-        guard !skipIfManualLocked else { return (false, false, false) }
+        guard autoLockOnShutter && !skipIfManualLocked else { return (false, false, false) }
         var lockedAF = false
         var lockedAE = false
         var lockedAWB = false
@@ -1371,6 +1504,138 @@ final class CameraManager: NSObject, ObservableObject {
                 device.unlockForConfiguration()
             } catch {
                 // Ignore
+            }
+        }
+    }
+
+    // MARK: - Live Trail Engine (0ms Lag Real-Time Video Stream Accumulation)
+    private func startLiveTrailCapture(_ state: LiveTrailSession, device: AVCaptureDevice) {
+        liveTrailSafetyWorkItem?.cancel()
+
+        if state.phase == .waitingFrontFreeze {
+            // Turn LED Torch ON 100% + set fast freeze exposure so the very first captured frame is razor-sharp!
+            configureExposure(
+                device: device,
+                manual: true,
+                shutterSeconds: CMTimeGetSeconds(state.freezeDuration),
+                iso: state.freezeISO,
+                completion: nil
+            )
+            setTorchOnImmediate(level: AVCaptureDevice.maxAvailableTorchLevel)
+            DispatchQueue.main.async {
+                self.capturePhaseLabel = "LIVE FREEZE ⚡"
+            }
+        } else {
+            if state.restoreModelingLight {
+                turnOffTorchImmediate()
+            }
+            applyLiveTrailAmbientExposure(state: state, device: device)
+            DispatchQueue.main.async {
+                self.capturePhaseLabel = "LIVE TRAIL (\(state.durationLabel))..."
+            }
+            startCaptureProgress(duration: state.durationSeconds)
+        }
+
+        liveTrailLock.lock()
+        liveTrailSession = state
+        liveTrailLock.unlock()
+
+        // Safety cutoff so capture can never hang if frames pause
+        let safety = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.liveTrailLock.lock()
+            let stuck = self.liveTrailSession
+            self.liveTrailSession = nil
+            self.liveTrailLock.unlock()
+            if let stuck {
+                self.finalizeLiveTrailCapture(stuck)
+            }
+        }
+        liveTrailSafetyWorkItem = safety
+        DispatchQueue.main.asyncAfter(deadline: .now() + state.durationSeconds + 2.5, execute: safety)
+    }
+
+    private func applyLiveTrailAmbientExposure(state: LiveTrailSession, device: AVCaptureDevice) {
+        // Keep video stream flowing smoothly at 15-30fps during live trail accumulation
+        if state.exposureMode == .auto {
+            configureExposure(device: device, manual: false, shutterSeconds: 0, iso: 0, completion: nil)
+        } else {
+            let smoothFrameSec = min(state.trailShutterSeconds, 1.0 / 18.0)
+            configureExposure(device: device, manual: true, shutterSeconds: smoothFrameSec, iso: state.trailISO, completion: nil)
+        }
+    }
+
+    private func finalizeLiveTrailCapture(_ lt: LiveTrailSession) {
+        liveTrailSafetyWorkItem?.cancel()
+        liveTrailSafetyWorkItem = nil
+        stopCaptureProgress()
+
+        torchQueue.async { [weak self] in
+            guard let self else { return }
+            if lt.restoreModelingLight {
+                self.setTorchOnImmediate(level: self.torchLevel)
+            } else {
+                self.turnOffTorchImmediate()
+            }
+        }
+
+        restoreLockedControlsAfterCapture(
+            restoreAF: lt.restoreAutoFocusAfter,
+            restoreAE: lt.restoreAutoExposureAfter,
+            restoreAWB: lt.restoreAutoWBAfter,
+            restoreCustomExposure: lt.restoreCustomPreviewAfter
+        )
+
+        DispatchQueue.main.async {
+            self.capturePhaseLabel = "SAVING LIVE TRAIL..."
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let rearFreeze: CGImage? = (lt.syncMode == .rearCurtain) ? lt.freezeCG : nil
+            let finalData = PhotoPostProcessor.finalizeLiveTrail(
+                trailCG: lt.accumulatedCG,
+                freezeCG: rearFreeze,
+                blendMode: lt.blendMode,
+                trailIntensity: lt.trailIntensity,
+                isHEIF: lt.isHEIF,
+                hdrEnabled: lt.hdrEnabled
+            )
+
+            if let finalData {
+                if let previewImage = UIImage(data: finalData) {
+                    let syncLabel = lt.syncMode == .off ? "Live \(lt.durationLabel)" : "Live \(lt.syncMode.rawValue) \(lt.durationLabel)"
+                    let fmtLabel = "\(lt.blendMode.rawValue)\(lt.hdrEnabled ? " · HDR" : "")"
+                    let shot = CapturedShotInfo(
+                        image: previewImage,
+                        shutterText: lt.durationLabel,
+                        isoText: "ISO \(Int(lt.trailISO.rounded()))",
+                        lensText: lt.lens.rawValue,
+                        syncText: syncLabel,
+                        formatText: fmtLabel,
+                        timingText: "0ms Live",
+                        timestamp: Date()
+                    )
+                    DispatchQueue.main.async {
+                        self.lastShot = shot
+                        self.sessionShots.insert(shot, at: 0)
+                        if self.sessionShots.count > 50 {
+                            self.sessionShots.removeLast()
+                        }
+                    }
+                }
+
+                self.saveCapturedResources(
+                    rawData: nil,
+                    processedData: finalData,
+                    format: lt.isHEIF ? .heif : .jpeg
+                )
+            }
+
+            DispatchQueue.main.async {
+                self.liveTrailPreviewImage = nil
+                self.isCapturing = false
+                self.capturePhaseLabel = ""
             }
         }
     }
@@ -2242,6 +2507,135 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         DispatchQueue.main.async {
             self.isCapturing = false
             self.capturePhaseLabel = ""
+        }
+    }
+}
+
+// MARK: - AVCaptureVideoDataOutputSampleBufferDelegate (Live Trail Engine)
+extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        liveTrailLock.lock()
+        guard var lt = liveTrailSession else {
+            liveTrailLock.unlock()
+            return
+        }
+        liveTrailLock.unlock()
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        switch lt.phase {
+        case .waitingFrontFreeze:
+            guard Date() >= lt.freezeReadyTime else { return }
+            let freezeCG = PhotoPostProcessor.makeCGImage(from: pixelBuffer)
+            lt.freezeCG = freezeCG
+            lt.accumulatedCG = freezeCG
+            lt.frameCount = 1
+            lt.phase = .accumulatingTrail
+            lt.trailStartDate = Date()
+
+            liveTrailLock.lock()
+            if liveTrailSession != nil {
+                liveTrailSession = lt
+            }
+            liveTrailLock.unlock()
+
+            // Immediately turn off LED torch & switch to smooth trail exposure with 0ms gap
+            turnOffTorchImmediate()
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.videoDevice else { return }
+                self.applyLiveTrailAmbientExposure(state: lt, device: device)
+            }
+
+            if let freezeCG {
+                let preview = UIImage(cgImage: freezeCG)
+                DispatchQueue.main.async {
+                    self.liveTrailPreviewImage = preview
+                    self.capturePhaseLabel = "LIVE TRAIL (\(lt.durationLabel))..."
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.capturePhaseLabel = "LIVE TRAIL (\(lt.durationLabel))..."
+                }
+            }
+            startCaptureProgress(duration: lt.durationSeconds)
+
+        case .accumulatingTrail:
+            if let updated = PhotoPostProcessor.accumulateLiveFrame(
+                accumulated: lt.accumulatedCG,
+                incoming: pixelBuffer,
+                blendMode: lt.blendMode,
+                trailIntensity: lt.trailIntensity,
+                frameCount: lt.frameCount
+            ) {
+                lt.accumulatedCG = updated
+            }
+            lt.frameCount += 1
+
+            if let acc = lt.accumulatedCG, lt.frameCount == 1 || lt.frameCount % 2 == 0 {
+                let preview = UIImage(cgImage: acc)
+                DispatchQueue.main.async {
+                    self.liveTrailPreviewImage = preview
+                }
+            }
+
+            if Date().timeIntervalSince(lt.trailStartDate) >= lt.durationSeconds {
+                if lt.syncMode == .rearCurtain {
+                    lt.phase = .waitingRearFreeze
+                    lt.freezeReadyTime = Date().addingTimeInterval(0.055)
+
+                    liveTrailLock.lock()
+                    if liveTrailSession != nil {
+                        liveTrailSession = lt
+                    }
+                    liveTrailLock.unlock()
+
+                    setTorchOnImmediate(level: AVCaptureDevice.maxAvailableTorchLevel)
+                    sessionQueue.async { [weak self] in
+                        guard let self, let device = self.videoDevice else { return }
+                        self.configureExposure(
+                            device: device,
+                            manual: true,
+                            shutterSeconds: CMTimeGetSeconds(lt.freezeDuration),
+                            iso: lt.freezeISO,
+                            completion: nil
+                        )
+                    }
+                    DispatchQueue.main.async {
+                        self.capturePhaseLabel = "REAR FREEZE ⚡"
+                    }
+                } else {
+                    lt.phase = .finishing
+                    liveTrailLock.lock()
+                    liveTrailSession = nil
+                    liveTrailLock.unlock()
+                    finalizeLiveTrailCapture(lt)
+                }
+            } else {
+                liveTrailLock.lock()
+                if liveTrailSession != nil {
+                    liveTrailSession = lt
+                }
+                liveTrailLock.unlock()
+            }
+
+        case .waitingRearFreeze:
+            guard Date() >= lt.freezeReadyTime else { return }
+            lt.freezeCG = PhotoPostProcessor.makeCGImage(from: pixelBuffer)
+            turnOffTorchImmediate()
+            lt.phase = .finishing
+
+            liveTrailLock.lock()
+            liveTrailSession = nil
+            liveTrailLock.unlock()
+
+            finalizeLiveTrailCapture(lt)
+
+        case .finishing:
+            return
         }
     }
 }

@@ -343,8 +343,8 @@ struct ControlPanelView: View {
     // MARK: - Flash / Instant Freeze, True Strobe & Torch Pulse Controls
     private var flashControls: some View {
         VStack(spacing: 8) {
-            // 3-Way Engine Switch: Instant Freeze (0ms pre-flash) | True Strobe (Hardware) | Torch Pulse (1-Frame RAW)
-            HStack(spacing: 5) {
+            // 4-Way Engine Switch: Live Trail | Instant | Strobe | Torch
+            HStack(spacing: 4) {
                 ForEach(FlashEngine.allCases) { engine in
                     let isSelected = camera.flashEngine == engine
                     Button {
@@ -353,11 +353,13 @@ struct ControlPanelView: View {
                             camera.torchSyncMode = .frontCurtain
                         }
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 2) {
                             Image(systemName: engineIcon(engine))
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 9, weight: .bold))
                             Text(engine.rawValue)
-                                .font(.caption2.weight(.bold))
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
@@ -369,6 +371,8 @@ struct ControlPanelView: View {
             }
 
             switch camera.flashEngine {
+            case .liveTrail:
+                liveTrailControls
             case .instantFreeze:
                 hybridControls(isInstantFreeze: true)
             case .trueStrobe:
@@ -381,6 +385,7 @@ struct ControlPanelView: View {
 
     private func engineIcon(_ engine: FlashEngine) -> String {
         switch engine {
+        case .liveTrail: return "hurricane"
         case .instantFreeze: return "bolt.circle.fill"
         case .trueStrobe: return "bolt.shield.fill"
         case .torchPulse: return "flashlight.on.fill"
@@ -389,9 +394,134 @@ struct ControlPanelView: View {
 
     private func engineColor(_ engine: FlashEngine) -> Color {
         switch engine {
+        case .liveTrail: return .mint
         case .instantFreeze: return .green
         case .trueStrobe: return .cyan
         case .torchPulse: return .yellow
+        }
+    }
+
+    private var liveTrailControls: some View {
+        VStack(spacing: 8) {
+            // Sync Order: Front (Freeze -> Live Trail), Rear (Live Trail -> Freeze), Off (Pure Live Trail)
+            HStack(spacing: 6) {
+                ForEach([TorchSyncMode.frontCurtain, .rearCurtain, .off]) { mode in
+                    let isSelected = camera.torchSyncMode == mode
+                    Button {
+                        camera.torchSyncMode = mode
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: mode.iconName)
+                                .font(.caption2)
+                            Text(mode == .frontCurtain ? "Front (Freeze→Trail)" : (mode == .rearCurtain ? "Rear (Trail→Freeze)" : "Off (Pure)"))
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(isSelected ? Color.yellow : Color.white.opacity(0.12))
+                        .foregroundColor(isSelected ? .black : .white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            // Live Trail Duration (0.25s - 4.0s)
+            HStack(spacing: 5) {
+                Text("Durasi")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.75))
+                ForEach(LiveTrailDurationOption.allCases) { opt in
+                    let sel = camera.liveTrailDuration == opt
+                    Button {
+                        camera.liveTrailDuration = opt
+                    } label: {
+                        Text(opt.label)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(sel ? Color.mint : Color.white.opacity(0.12))
+                            .foregroundColor(sel ? .black : .white)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+
+            if camera.torchSyncMode != .off {
+                HStack(spacing: 5) {
+                    Text("Freeze")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                    ForEach(FreezeShutterOption.allCases) { opt in
+                        let sel = camera.freezeShutter == opt
+                        Button {
+                            camera.freezeShutter = opt
+                        } label: {
+                            Text(opt.rawValue)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(sel ? Color.mint : Color.white.opacity(0.12))
+                                .foregroundColor(sel ? .black : .white)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    ForEach([FreezeISOOption.iso800, .iso1200, .iso1600]) { opt in
+                        let sel = camera.freezeISO == opt
+                        Button {
+                            camera.freezeISO = opt
+                        } label: {
+                            Text(opt.label)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 4)
+                                .background(sel ? Color.yellow : Color.white.opacity(0.12))
+                                .foregroundColor(sel ? .black : .white)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text("Blend")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.75))
+                ForEach(StrobeBlendMode.allCases) { blend in
+                    let sel = camera.strobeBlendMode == blend
+                    Button {
+                        camera.strobeBlendMode = blend
+                    } label: {
+                        Text(blend.rawValue)
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(sel ? Color.mint : Color.white.opacity(0.12))
+                            .foregroundColor(sel ? .black : .white)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+
+            VStack(spacing: 2) {
+                HStack {
+                    Text("Trail Intensity")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.75))
+                    Spacer()
+                    Text("\(Int((camera.strobeTrailIntensity * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundColor(.mint)
+                }
+                Slider(value: $camera.strobeTrailIntensity, in: 0.25...1.0, step: 0.05)
+                    .tint(.mint)
+            }
+
+            Text("0ms lag & 0ms celah! Efek putaran/jejak cahaya langsung tampil LIVE di layar selama \(camera.liveTrailDuration.label).")
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.6))
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

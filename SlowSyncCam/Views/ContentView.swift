@@ -66,6 +66,14 @@ struct ContentView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
+                if let liveImg = camera.liveTrailPreviewImage {
+                    Image(uiImage: liveImg)
+                        .resizable()
+                        .scaledToFill()
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .allowsHitTesting(false)
+                }
+
                 if camera.showGrid {
                     RuleOfThirdsGrid()
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -308,10 +316,30 @@ struct ContentView: View {
                     Text("AE/AF")
                         .font(.system(size: 10, weight: .bold))
                 }
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 7)
                 .background(camera.isAEAFManualLocked ? Color.yellow : Color.black.opacity(0.5))
                 .foregroundColor(camera.isAEAFManualLocked ? .black : .white.opacity(0.9))
+                .clipShape(Capsule())
+            }
+            .disabled(camera.isCapturing)
+
+            Button {
+                camera.autoLockOnShutter.toggle()
+                camera.showStatus(camera.autoLockOnShutter
+                    ? "Auto-Lock (AF/AE/WB) saat jepret: ON"
+                    : "Auto-Lock saat jepret: OFF")
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: camera.autoLockOnShutter ? "bolt.badge.a.fill" : "bolt.slash")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("AutoLock")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+                .background(camera.autoLockOnShutter ? Color.mint.opacity(0.9) : Color.black.opacity(0.5))
+                .foregroundColor(camera.autoLockOnShutter ? .black : .white.opacity(0.75))
                 .clipShape(Capsule())
             }
             .disabled(camera.isCapturing)
@@ -359,6 +387,8 @@ struct ContentView: View {
             }
         case .flash:
             switch camera.flashEngine {
+            case .liveTrail:
+                return "Live·\(camera.liveTrailDuration.label)"
             case .instantFreeze:
                 switch camera.torchSyncMode {
                 case .off: return "Off"
@@ -467,14 +497,18 @@ struct ContentView: View {
             } label: {
                 let activeColor: Color = {
                     switch camera.flashEngine {
+                    case .liveTrail: return .mint
                     case .instantFreeze: return .green
                     case .trueStrobe: return .cyan
                     case .torchPulse: return .yellow
                     }
                 }()
                 let activeIcon: String = {
-                    guard camera.torchSyncMode != .off else { return camera.torchSyncMode.iconName }
+                    guard camera.torchSyncMode != .off else {
+                        return camera.flashEngine == .liveTrail ? "hurricane" : camera.torchSyncMode.iconName
+                    }
                     switch camera.flashEngine {
+                    case .liveTrail: return "hurricane"
                     case .instantFreeze: return "bolt.circle.fill"
                     case .trueStrobe: return "bolt.shield.fill"
                     case .torchPulse: return camera.torchSyncMode.iconName
@@ -483,12 +517,12 @@ struct ContentView: View {
                 VStack(spacing: 3) {
                     Image(systemName: activeIcon)
                         .font(.system(size: 18, weight: .semibold))
-                    Text(camera.torchSyncMode.rawValue)
+                    Text(camera.flashEngine == .liveTrail ? "Live" : camera.torchSyncMode.rawValue)
                         .font(.system(size: 10, weight: .bold))
                 }
-                .foregroundColor(camera.torchSyncMode == .off ? .white.opacity(0.65) : activeColor)
+                .foregroundColor((camera.torchSyncMode == .off && camera.flashEngine != .liveTrail) ? .white.opacity(0.65) : activeColor)
                 .frame(width: 52, height: 52)
-                .background(camera.torchSyncMode == .off ? Color.white.opacity(0.1) : activeColor.opacity(0.16))
+                .background((camera.torchSyncMode == .off && camera.flashEngine != .liveTrail) ? Color.white.opacity(0.1) : activeColor.opacity(0.16))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
