@@ -271,32 +271,51 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Lens Switcher
+    // MARK: - Lens Switcher + Quick AE/AF Lock
     private var lensSwitcherBar: some View {
-        HStack(spacing: 6) {
-            ForEach(camera.availableLenses) { lens in
-                let isSelected = camera.activeLens == lens
-                Button {
-                    baseZoomFactor = 1.0
-                    camera.switchLens(to: lens)
-                } label: {
-                    Text(isSelected && camera.currentZoomFactor > 1.05
-                         ? String(format: "%.1f×", camera.currentZoomFactor)
-                         : lens.rawValue)
-                        .font(.caption2.monospacedDigit().weight(.bold))
-                        .frame(minWidth: 34, minHeight: 28)
-                        .padding(.horizontal, 4)
-                        .background(isSelected ? Color.yellow : Color.black.opacity(0.55))
-                        .foregroundColor(isSelected ? .black : .white)
-                        .clipShape(Capsule())
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(camera.availableLenses) { lens in
+                    let isSelected = camera.activeLens == lens
+                    Button {
+                        baseZoomFactor = 1.0
+                        camera.switchLens(to: lens)
+                    } label: {
+                        Text(isSelected && camera.currentZoomFactor > 1.05
+                             ? String(format: "%.1f×", camera.currentZoomFactor)
+                             : lens.rawValue)
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .frame(minWidth: 34, minHeight: 28)
+                            .padding(.horizontal, 4)
+                            .background(isSelected ? Color.yellow : Color.black.opacity(0.55))
+                            .foregroundColor(isSelected ? .black : .white)
+                            .clipShape(Capsule())
+                    }
+                    .disabled(camera.isCapturing)
                 }
-                .disabled(camera.isCapturing)
             }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(0.45))
+            .clipShape(Capsule())
+
+            Button {
+                camera.toggleAEAFLock()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: camera.isAEAFManualLocked ? "lock.fill" : "lock.open")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("AE/AF")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(camera.isAEAFManualLocked ? Color.yellow : Color.black.opacity(0.5))
+                .foregroundColor(camera.isAEAFManualLocked ? .black : .white.opacity(0.9))
+                .clipShape(Capsule())
+            }
+            .disabled(camera.isCapturing)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.black.opacity(0.45))
-        .clipShape(Capsule())
     }
 
     // MARK: - Parameter Tab Strip

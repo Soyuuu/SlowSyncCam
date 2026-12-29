@@ -125,6 +125,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     // Focus Controls
     private var suppressFocusApply = false
+    @Published var isAEAFManualLocked = false
     @Published var isManualFocus = false {
         didSet {
             guard !isLoadingSettings else { return }
@@ -192,6 +193,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var torchStopWorkItem: DispatchWorkItem?
     private var torchSafetyWorkItem: DispatchWorkItem?
     private var activeCaptureContext: CaptureContext?
+    private let hybridLock = NSLock()
     private var hybridState: HybridCaptureState?
     private var pendingRawData: Data?
     private var pendingProcessedData: Data?
@@ -215,6 +217,8 @@ final class CameraManager: NSObject, ObservableObject {
         let wasBracketCapture: Bool
         let hdrEnabled: Bool
         let restoreAutoExposureAfterCapture: Bool
+        let restoreAutoFocusAfterCapture: Bool
+        let restoreAutoWBAfterCapture: Bool
         let restoreModelingLight: Bool
     }
 
@@ -239,7 +243,14 @@ final class CameraManager: NSObject, ObservableObject {
         let hdrEnabled: Bool
         let deviceOrientation: UIDeviceOrientation
         let restoreCustomPreviewAfter: Bool
+        let restoreAutoExposureAfter: Bool
+        let restoreAutoFocusAfter: Bool
+        let restoreAutoWBAfter: Bool
         let restoreModelingLight: Bool
+        var strobeUniqueID: Int64?
+        var trailUniqueID: Int64?
+        var secondShotLaunched: Bool
+        var completedShotsCount: Int
         var strobeData: Data?
         var trailData: Data?
     }
@@ -542,8 +553,31 @@ final class CameraManager: NSObject, ObservableObject {
 
         session.commitConfiguration()
 
+        preparePhotoCapturePipeline()
         updateHardwareCapabilities(from: device, lens: lens)
         applyLiveSettingsOnSessionQueue(device: device)
+    }
+
+    /// Pre-allocates HEIF/JPEG capture buffers upfront so shutter press has lower launch latency.
+    private func preparePhotoCapturePipeline() {
+        var prepared: [AVCapturePhotoSettings] = []
+        if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            let hevc = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            hevc.photoQualityPrioritization = .speed
+            hevc.flashMode = .off
+            if photoOutput.isAutoRedEyeReductionSupported {
+                hevc.isAutoRedEyeReductionEnabled = false
+            }
+            prepared.append(hevc)
+        }
+        let jpeg = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+        jpeg.photoQualityPrioritization = .speed
+        jpeg.flashMode = .off
+        if photoOutput.isAutoRedEyeReductionSupported {
+            jpeg.isAutoRedEyeReductionEnabled = false
+        }
+        prepared.append(jpeg)
+        photoOutput.setPreparedPhotoSettingsArray(prepared, completionHandler: nil)
     }
 
     private func preferredRawPixelFormat() -> OSType? {
@@ -641,6 +675,7 @@ final class CameraManager: NSObject, ObservableObject {
     func switchLens(to lens: CameraLens) {
         guard !isCapturing, lens != activeLens, availableLenses.contains(lens) else { return }
         activeLens = lens
+        isAEAFManualLocked = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.turnOffTorchImmediate()
@@ -757,7 +792,58 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    func toggleAEAFLock() {
+        guard !isCapturing else { return }
+        let newState = !isAEAFManualLocked
+        isAEAFManualLocked = newState
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if newState {
+                    if device.isFocusModeSupported(.locked) {
+                        device.focusMode = .locked
+                    }
+                    if device.isExposureModeSupported(.locked) && device.exposureMode != .custom {
+                        device.exposureMode = .locked
+                    }
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        var gains = device.deviceWhiteBalanceGains
+                        let maxGain = device.maxWhiteBalanceGain
+                        gains.redGain = max(1.0, min(gains.redGain, maxGain))
+                        gains.greenGain = max(1.0, min(gains.greenGain, maxGain))
+                        gains.blueGain = max(1.0, min(gains.blueGain, maxGain))
+                        device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+                    }
+                } else {
+                    if !self.isManualFocus && device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                    if (self.exposureMode == .auto || self.brightViewfinder),
+                       device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    if !self.isManualWB && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.showStatus(newState ? "AE/AF Lock: ON (jepret instan)" : "AE/AF Lock: OFF")
+                }
+            } catch {
+                // Ignore
+            }
+        }
+    }
+
     func focusAt(devicePoint: CGPoint) {
+        DispatchQueue.main.async {
+            if self.isAEAFManualLocked {
+                self.isAEAFManualLocked = false
+            }
+        }
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoDevice else { return }
             do {
@@ -972,7 +1058,9 @@ final class CameraManager: NSObject, ObservableObject {
             self.measuredWillCaptureMs = nil
             self.pendingRawData = nil
             self.pendingProcessedData = nil
+            self.hybridLock.lock()
             self.hybridState = nil
+            self.hybridLock.unlock()
 
             // 1. Clamp shutter to active lens hardware range
             let minDur = device.activeFormat.minExposureDuration
@@ -981,7 +1069,7 @@ final class CameraManager: NSObject, ObservableObject {
             let clampedDur = CMTimeClampToRange(requestedDur, range: CMTimeRange(start: minDur, end: maxDur))
             let clampedShutterSec = max(0.001, CMTimeGetSeconds(clampedDur))
 
-            // 2. Compute capped Auto ISO from clean ambient metering BEFORE flash/LED fires
+            // 2. Compute capped Auto ISO from clean ambient metering BEFORE locking/flashing
             let targetISO: Float
             switch mode {
             case .shutterPriority:
@@ -1002,10 +1090,18 @@ final class CameraManager: NSObject, ObservableObject {
                 targetISO = device.iso
             }
 
-            // Branch to 2-shot Hybrid True Hardware Strobe + Slow Trail engine when selected
+            // 3. Instant shutter-press lock: freeze AF & AWB (and AE for strobe) immediately so iOS
+            // skips 300-600ms of dark-room AF hunting & AWB convergence!
             let useHybridStrobe = (engine == .trueStrobe)
                 && (syncMode == .frontCurtain || syncMode == .rearCurtain)
                 && self.photoOutput.supportedFlashModes.contains(.on)
+
+            let manualLocked = self.isAEAFManualLocked
+            let lockResult = self.lockControlsForFastShutter(
+                device: device,
+                lockExposure: useHybridStrobe,
+                skipIfManualLocked: manualLocked
+            )
 
             if useHybridStrobe {
                 let isHEIF = (requestedFormat == .heif)
@@ -1028,8 +1124,15 @@ final class CameraManager: NSObject, ObservableObject {
                     isHEIF: isHEIF,
                     hdrEnabled: hdrEnabled,
                     deviceOrientation: deviceOrientation,
-                    restoreCustomPreviewAfter: (mode != .auto && !brightVF),
+                    restoreCustomPreviewAfter: (mode != .auto && !brightVF && !manualLocked),
+                    restoreAutoExposureAfter: lockResult.lockedAE,
+                    restoreAutoFocusAfter: lockResult.lockedAF,
+                    restoreAutoWBAfter: lockResult.lockedAWB,
                     restoreModelingLight: wasModeling,
+                    strobeUniqueID: nil,
+                    trailUniqueID: nil,
+                    secondShotLaunched: false,
+                    completedShotsCount: 0,
                     strobeData: nil,
                     trailData: nil
                 )
@@ -1054,7 +1157,7 @@ final class CameraManager: NSObject, ObservableObject {
                 : clampedShutterSec
 
             let useBracket = (mode != .auto) && self.photoOutput.maxBracketedCapturePhotoCount >= 1
-            let shouldDropBrightVF = (mode != .auto) && brightVF
+            let shouldDropBrightVF = (mode != .auto) && brightVF && !manualLocked
 
             let context = CaptureContext(
                 exposureMode: mode,
@@ -1068,7 +1171,9 @@ final class CameraManager: NSObject, ObservableObject {
                 effectiveFormat: effectiveFormat,
                 wasBracketCapture: useBracket,
                 hdrEnabled: hdrEnabled,
-                restoreAutoExposureAfterCapture: shouldDropBrightVF,
+                restoreAutoExposureAfterCapture: shouldDropBrightVF || lockResult.lockedAE,
+                restoreAutoFocusAfterCapture: lockResult.lockedAF,
+                restoreAutoWBAfterCapture: lockResult.lockedAWB,
                 restoreModelingLight: wasModeling
             )
 
@@ -1134,29 +1239,109 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    /// Locks AF, AWB, and (optionally) AE instantaneously on shutter press to eliminate AF/AWB hunting delay.
+    private func lockControlsForFastShutter(
+        device: AVCaptureDevice,
+        lockExposure: Bool,
+        skipIfManualLocked: Bool
+    ) -> (lockedAF: Bool, lockedAE: Bool, lockedAWB: Bool) {
+        guard !skipIfManualLocked else { return (false, false, false) }
+        var lockedAF = false
+        var lockedAE = false
+        var lockedAWB = false
+
+        do {
+            try device.lockForConfiguration()
+
+            if !isManualFocus && device.focusMode != .locked && device.isFocusModeSupported(.locked) {
+                device.focusMode = .locked
+                lockedAF = true
+            }
+
+            if !isManualWB && device.whiteBalanceMode != .locked && device.isWhiteBalanceModeSupported(.locked) {
+                var gains = device.deviceWhiteBalanceGains
+                let maxGain = device.maxWhiteBalanceGain
+                gains.redGain = max(1.0, min(gains.redGain, maxGain))
+                gains.greenGain = max(1.0, min(gains.greenGain, maxGain))
+                gains.blueGain = max(1.0, min(gains.blueGain, maxGain))
+                device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+                lockedAWB = true
+            }
+
+            if lockExposure && device.exposureMode == .continuousAutoExposure && device.isExposureModeSupported(.locked) {
+                device.exposureMode = .locked
+                lockedAE = true
+            }
+
+            device.unlockForConfiguration()
+        } catch {
+            // Ignore transient lock error
+        }
+
+        return (lockedAF, lockedAE, lockedAWB)
+    }
+
+    private func restoreLockedControlsAfterCapture(
+        restoreAF: Bool,
+        restoreAE: Bool,
+        restoreAWB: Bool,
+        restoreCustomExposure: Bool
+    ) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDevice, !self.isAEAFManualLocked else { return }
+
+            if restoreCustomExposure {
+                self.configureExposure(
+                    device: device,
+                    manual: true,
+                    shutterSeconds: self.shutterSeconds,
+                    iso: (self.exposureMode == .shutterPriority) ? self.computedAutoISO : self.iso,
+                    completion: nil
+                )
+            }
+
+            do {
+                try device.lockForConfiguration()
+                if restoreAF && !self.isManualFocus && device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                if restoreAE && !restoreCustomExposure && device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                if restoreAWB && !self.isManualWB && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                device.unlockForConfiguration()
+            } catch {
+                // Ignore
+            }
+        }
+    }
+
     // MARK: - 2-Shot Hybrid True Hardware Strobe + Slow Shutter Trail
     private func startHybridCapture(state: HybridCaptureState, device: AVCaptureDevice) {
         if state.restoreModelingLight {
             turnOffTorchImmediate()
         }
+        hybridLock.lock()
         hybridState = state
+        hybridLock.unlock()
         activeCaptureContext = nil
 
         if state.stage == .strobeFirst {
-            ensureAutoExposureThenFireStrobe(state: state, device: device)
+            ensureFlashReadyExposureThenFireStrobe(state: state, device: device)
         } else {
             fireHybridTrailShot(state: state)
         }
     }
 
-    private func ensureAutoExposureThenFireStrobe(state: HybridCaptureState, device: AVCaptureDevice) {
+    private func ensureFlashReadyExposureThenFireStrobe(state: HybridCaptureState, device: AVCaptureDevice) {
         DispatchQueue.main.async {
             self.capturePhaseLabel = "TRUE STROBE FLASH ⚡"
         }
 
-        // Apple requires continuousAutoExposure (NOT .custom) so real hardware flash strobe fires!
-        let needsSwitch = device.exposureMode != .continuousAutoExposure
-        if needsSwitch && device.isExposureModeSupported(.continuousAutoExposure) {
+        // Apple allows flashMode = .on in .locked or .continuousAutoExposure (ONLY .custom disables flash!)
+        if device.exposureMode == .custom && device.isExposureModeSupported(.continuousAutoExposure) {
             do {
                 try device.lockForConfiguration()
                 device.exposureMode = .continuousAutoExposure
@@ -1164,7 +1349,7 @@ final class CameraManager: NSObject, ObservableObject {
             } catch {
                 // Proceed anyway
             }
-            sessionQueue.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+            sessionQueue.asyncAfter(deadline: .now() + 0.035) { [weak self] in
                 self?.fireHybridStrobeShot(state: state)
             }
         } else {
@@ -1185,7 +1370,9 @@ final class CameraManager: NSObject, ObservableObject {
         if photoOutput.supportedFlashModes.contains(.on) {
             settings.flashMode = .on
         }
-        // .speed minimizes transition gap between strobe freeze frame and slow-shutter trail frame
+        if photoOutput.isAutoRedEyeReductionSupported {
+            settings.isAutoRedEyeReductionEnabled = false
+        }
         settings.photoQualityPrioritization = .speed
 
         if let connection = photoOutput.connection(with: .video) {
@@ -1194,6 +1381,10 @@ final class CameraManager: NSObject, ObservableObject {
                 connection.preferredVideoStabilizationMode = (state.lens == .telephoto) ? .off : .standard
             }
         }
+
+        hybridLock.lock()
+        hybridState?.strobeUniqueID = settings.uniqueID
+        hybridLock.unlock()
 
         captureLaunchDate = Date()
         photoOutput.capturePhoto(with: settings, delegate: self)
@@ -1230,6 +1421,10 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
+        hybridLock.lock()
+        hybridState?.trailUniqueID = settings.uniqueID
+        hybridLock.unlock()
+
         captureLaunchDate = Date()
         photoOutput.capturePhoto(with: settings, delegate: self)
         startCaptureProgress(duration: state.trailSeconds + (calibratedPipelineLeadMs / 1000.0))
@@ -1247,18 +1442,12 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
-        if hybrid.restoreCustomPreviewAfter {
-            sessionQueue.async { [weak self] in
-                guard let self, let device = self.videoDevice else { return }
-                self.configureExposure(
-                    device: device,
-                    manual: true,
-                    shutterSeconds: self.shutterSeconds,
-                    iso: (self.exposureMode == .shutterPriority) ? self.computedAutoISO : self.iso,
-                    completion: nil
-                )
-            }
-        }
+        restoreLockedControlsAfterCapture(
+            restoreAF: hybrid.restoreAutoFocusAfter,
+            restoreAE: hybrid.restoreAutoExposureAfter,
+            restoreAWB: hybrid.restoreAutoWBAfter,
+            restoreCustomExposure: hybrid.restoreCustomPreviewAfter
+        )
 
         DispatchQueue.main.async {
             self.capturePhaseLabel = "BLENDING..."
@@ -1674,6 +1863,42 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
         }
     }
 
+    /// Fires the moment physical exposure ends (150-250ms BEFORE image processing finishes!) —
+    /// immediately overlaps Shot 2 in True Strobe Hybrid mode for tighter freeze-to-trail continuity.
+    func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        var nextToLaunch: (HybridStage, HybridCaptureState)?
+
+        hybridLock.lock()
+        if var hybrid = hybridState, !hybrid.secondShotLaunched {
+            if hybrid.stage == .strobeFirst && resolvedSettings.uniqueID == hybrid.strobeUniqueID {
+                hybrid.secondShotLaunched = true
+                hybrid.stage = .trailSecond
+                hybridState = hybrid
+                nextToLaunch = (.trailSecond, hybrid)
+            } else if hybrid.stage == .trailFirst && resolvedSettings.uniqueID == hybrid.trailUniqueID {
+                hybrid.secondShotLaunched = true
+                hybrid.stage = .strobeSecond
+                hybridState = hybrid
+                nextToLaunch = (.strobeSecond, hybrid)
+            }
+        }
+        hybridLock.unlock()
+
+        if let (nextStage, snapshot) = nextToLaunch {
+            if nextStage == .trailSecond {
+                sessionQueue.async { [weak self] in
+                    self?.fireHybridTrailShot(state: snapshot)
+                }
+            } else if nextStage == .strobeSecond {
+                stopCaptureProgress()
+                sessionQueue.async { [weak self] in
+                    guard let self, let device = self.videoDevice else { return }
+                    self.ensureFlashReadyExposureThenFireStrobe(state: snapshot, device: device)
+                }
+            }
+        }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error {
             showStatus("Gagal memproses foto: \(error.localizedDescription)")
@@ -1684,17 +1909,26 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             return
         }
 
-        // Route 2-shot Hybrid True Strobe + Slow Trail frames
+        // Route 2-shot Hybrid True Strobe + Slow Trail frames safely by uniqueID
+        hybridLock.lock()
         if var hybrid = hybridState {
-            switch hybrid.stage {
-            case .strobeFirst, .strobeSecond:
+            let uid = photo.resolvedSettings.uniqueID
+            if uid == hybrid.strobeUniqueID {
                 hybrid.strobeData = rawBytes
-            case .trailFirst, .trailSecond:
+            } else if uid == hybrid.trailUniqueID {
                 hybrid.trailData = rawBytes
+            } else {
+                // Fallback by current stage
+                switch hybrid.stage {
+                case .strobeFirst, .strobeSecond: hybrid.strobeData = rawBytes
+                case .trailFirst, .trailSecond: hybrid.trailData = rawBytes
+                }
             }
             hybridState = hybrid
+            hybridLock.unlock()
             return
         }
+        hybridLock.unlock()
 
         let ctx = activeCaptureContext
 
@@ -1762,43 +1996,75 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        // Handle 2-shot Hybrid True Strobe state transitions
+        // Handle 2-shot Hybrid True Strobe completion (with overlapped Shot 2 support)
+        var hybridToFinish: HybridCaptureState?
+        var hybridAbort: HybridCaptureState?
+        var hybridFallbackNext: (HybridStage, HybridCaptureState)?
+        var handledByHybrid = false
+
+        hybridLock.lock()
         if var hybrid = hybridState {
-            if let error {
+            handledByHybrid = true
+            if error != nil && !hybrid.secondShotLaunched {
+                hybridAbort = hybrid
                 hybridState = nil
+            } else {
+                hybrid.completedShotsCount += 1
+                if !hybrid.secondShotLaunched {
+                    // Fallback if didCapturePhotoFor didn't fire before didFinishCaptureFor
+                    hybrid.secondShotLaunched = true
+                    if hybrid.stage == .strobeFirst {
+                        hybrid.stage = .trailSecond
+                        hybridState = hybrid
+                        hybridFallbackNext = (.trailSecond, hybrid)
+                    } else if hybrid.stage == .trailFirst {
+                        hybrid.stage = .strobeSecond
+                        hybridState = hybrid
+                        hybridFallbackNext = (.strobeSecond, hybrid)
+                    } else {
+                        hybridToFinish = hybrid
+                        hybridState = nil
+                    }
+                } else if hybrid.completedShotsCount >= 2 {
+                    hybridToFinish = hybrid
+                    hybridState = nil
+                } else {
+                    hybridState = hybrid
+                }
+            }
+        }
+        hybridLock.unlock()
+
+        if handledByHybrid {
+            if let aborted = hybridAbort {
                 stopCaptureProgress()
-                showStatus("True Strobe error: \(error.localizedDescription)")
+                restoreLockedControlsAfterCapture(
+                    restoreAF: aborted.restoreAutoFocusAfter,
+                    restoreAE: aborted.restoreAutoExposureAfter,
+                    restoreAWB: aborted.restoreAutoWBAfter,
+                    restoreCustomExposure: aborted.restoreCustomPreviewAfter
+                )
+                showStatus("True Strobe error: \(error?.localizedDescription ?? "Unknown")")
                 DispatchQueue.main.async {
                     self.isCapturing = false
                     self.capturePhaseLabel = ""
                 }
-                return
-            }
-
-            switch hybrid.stage {
-            case .strobeFirst:
-                hybrid.stage = .trailSecond
-                hybridState = hybrid
-                sessionQueue.async { [weak self] in
-                    self?.fireHybridTrailShot(state: hybrid)
+            } else if let (nextStage, snapshot) = hybridFallbackNext {
+                if nextStage == .trailSecond {
+                    sessionQueue.async { [weak self] in
+                        self?.fireHybridTrailShot(state: snapshot)
+                    }
+                } else if nextStage == .strobeSecond {
+                    stopCaptureProgress()
+                    sessionQueue.async { [weak self] in
+                        guard let self, let device = self.videoDevice else { return }
+                        self.ensureFlashReadyExposureThenFireStrobe(state: snapshot, device: device)
+                    }
                 }
-                return
-
-            case .trailFirst:
-                hybrid.stage = .strobeSecond
-                hybridState = hybrid
-                stopCaptureProgress()
-                sessionQueue.async { [weak self] in
-                    guard let self, let device = self.videoDevice else { return }
-                    self.ensureAutoExposureThenFireStrobe(state: hybrid, device: device)
-                }
-                return
-
-            case .trailSecond, .strobeSecond:
-                hybridState = nil
-                finishHybridCapture(hybrid)
-                return
+            } else if let finished = hybridToFinish {
+                finishHybridCapture(finished)
             }
+            return
         }
 
         let ctx = activeCaptureContext
@@ -1821,18 +2087,13 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
             }
         }
 
-        if ctx?.restoreAutoExposureAfterCapture == true {
-            sessionQueue.async { [weak self] in
-                guard let self, let device = self.videoDevice,
-                      device.isExposureModeSupported(.continuousAutoExposure) else { return }
-                do {
-                    try device.lockForConfiguration()
-                    device.exposureMode = .continuousAutoExposure
-                    device.unlockForConfiguration()
-                } catch {
-                    // Ignore transient restore error
-                }
-            }
+        if let ctx {
+            restoreLockedControlsAfterCapture(
+                restoreAF: ctx.restoreAutoFocusAfterCapture,
+                restoreAE: ctx.restoreAutoExposureAfterCapture,
+                restoreAWB: ctx.restoreAutoWBAfterCapture,
+                restoreCustomExposure: false
+            )
         }
 
         if error == nil {
@@ -1847,6 +2108,7 @@ extension CameraManager: AVCapturePhotoCaptureDelegate {
 
         DispatchQueue.main.async {
             self.isCapturing = false
+            self.capturePhaseLabel = ""
         }
     }
 }
